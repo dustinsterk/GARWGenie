@@ -443,10 +443,10 @@ LOG_DIR = CONFIG_DIR / "logs"               # one file per day, every action + e
 # off the binary on the unit at install time — whatever the firmware author ships is what gets used.
 UPDATER_MARKER = "K99updater start "
 FIRMWARE_SCRATCH = "/mnt"                   # where the stock updater unpacks (the tar's run script cd's here)
-# Firmware 6.05+ has its own updater in the dash app (the phone's UPDATE panel uses it):
+# Firmware 5.97+ has its own updater in the dash app (the phone's UPDATE panel uses it):
 # POST the package to http://<unit>/update?name=<file name>, then GET /update for the state.
 WEB_UPDATE_PORT = 80
-WEB_UPDATE_MIN_VERSION = 6.05             # first firmware with the dash's web updater
+WEB_UPDATE_MIN_VERSION = 5.97             # first firmware with the dash's web updater
 WEB_UPDATE_PATH = "/update"
 WEB_UPDATE_INSTALL_TIMEOUT = 15 * 60        # seconds the dash may spend installing
 WEB_UPDATE_BACK_TIMEOUT = 4 * 60            # seconds to wait for the unit after it reboots itself
@@ -3477,11 +3477,11 @@ echo "@@ic7_bin=$(ls -l /opt/IC7/bin/IC7 2>/dev/null | awk '{print $5}')"
         import shutil
         return shutil.which("ccrypt")
 
-    # -- firmware through the dash's own updater (firmware 6.05+) -------------
+    # -- firmware through the dash's own updater (firmware 5.97+) -------------
     def web_update_status(self, timeout: float = 4) -> Optional[dict]:
         """The dash app's update state from GET /update, e.g. {"enabled": true, "parked": true,
         "state": "idle", "progress": 0, "message": ""}. None when the unit doesn't answer it
-        (firmware before 6.05 has no web updater; 5.5 has no web server at all)."""
+        (firmware before 5.97 has no web updater; 5.5 has no web server at all)."""
         try:
             conn = http.client.HTTPConnection(self.host, WEB_UPDATE_PORT, timeout=timeout)
             try:
@@ -3519,7 +3519,7 @@ echo "@@ic7_bin=$(ls -l /opt/IC7/bin/IC7 2>/dev/null | awk '{print $5}')"
 
     def install_firmware_web(self, archive_path: str, status: dict, on_step=lambda step: None) -> dict:
         """
-        Firmware 6.05+: hand the package to the dash app's own updater, the same path as the
+        Firmware 5.97+: hand the package to the dash app's own updater, the same path as the
         phone's UPDATE panel. The dash shows its update banner, takes one update at a time,
         refuses while the car is moving or when /opt/IC7/webupdate_off exists, decrypts with its
         own key, runs the package's run script and then reboots the unit by itself.
@@ -3660,24 +3660,26 @@ echo "@@ic7_bin=$(ls -l /opt/IC7/bin/IC7 2>/dev/null | awk '{print $5}')"
         Caller reboots unless result['rebooted'] is set.
         Returns {'before': layout, 'after': layout, 'version': float|None, 'display': str|None}.
 
-        Firmware 6.05+ has its own web updater: when the unit runs 6.05 or later and answers GET /update,
+        Firmware 5.97+ has its own web updater: when the unit runs 5.97 or later and answers GET /update,
         the package goes there instead (install_firmware_web), and the unit reboots by itself.
         """
         import shutil
         import tarfile
         import tempfile
 
-        # Firmware 6.05+ only (a unit whose version can't be read is judged by the endpoint alone), and the
-        # dash's own updater only takes the file under its real name (version*.zip / *.cpt).
+        # Firmware 5.97+ only (a unit whose version can't be read is judged by the endpoint alone), and the
+        # dash's own updater only takes the file under its real name: version….zip or version….cpt.
         fw_display, fw_number = self._read_version()
         web_ok = fw_number is None or fw_number >= WEB_UPDATE_MIN_VERSION - 1e-9
+        fname = os.path.basename(archive_path).lower()
+        web_name = fname.startswith("version") and fname.endswith((".zip", ".cpt"))
         if not web_ok:
             self.log(f"Unit runs firmware v{fw_display} (the built-in web updater needs {WEB_UPDATE_MIN_VERSION:.2f}+): "
                      "installing over SSH.")
-        elif not os.path.basename(archive_path).lower().startswith("version") and self.web_update_status() is not None:
+        elif not web_name and self.web_update_status() is not None:
             self.log("This unit has the built-in web updater, but it only accepts packages under their original "
-                     "name (version….zip): installing over SSH instead.")
-        if web_ok and os.path.basename(archive_path).lower().startswith("version"):
+                     "name (version….zip or version….cpt): installing over SSH instead.")
+        if web_ok and web_name:
             if zipfile.is_zipfile(archive_path):
                 with zipfile.ZipFile(archive_path) as zf:
                     cpts = [n for n in zf.namelist() if n.lower().endswith(".tar.cpt") and not n.startswith("__MACOSX")]
