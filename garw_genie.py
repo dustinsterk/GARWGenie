@@ -22,6 +22,7 @@ Dependencies:  pip install paramiko      (GitHub access uses only the stdlib)
 """
 
 import base64
+import http.client
 import io
 import json
 import logging
@@ -109,7 +110,7 @@ except Exception as _e:  # pragma: no cover — not just ImportError: a broken d
     PARAMIKO_ERROR = f"{type(_e).__name__}: {_e}"
 
 APP_NAME = "GARW Genie"
-APP_VERSION = "6.2.1"
+APP_VERSION = "6.2.2"
 
 TARGET_SSID = "GARW"
 WIFI_PASSWORD = "garwicxX"      # the unit's own hotspot; editable in the header
@@ -442,6 +443,13 @@ LOG_DIR = CONFIG_DIR / "logs"               # one file per day, every action + e
 # off the binary on the unit at install time — whatever the firmware author ships is what gets used.
 UPDATER_MARKER = "K99updater start "
 FIRMWARE_SCRATCH = "/mnt"                   # where the stock updater unpacks (the tar's run script cd's here)
+# Firmware 6.05+ has its own updater in the dash app (the phone's UPDATE panel uses it):
+# POST the package to http://<unit>/update?name=<file name>, then GET /update for the state.
+WEB_UPDATE_PORT = 80
+WEB_UPDATE_MIN_VERSION = 6.05             # first firmware with the dash's web updater
+WEB_UPDATE_PATH = "/update"
+WEB_UPDATE_INSTALL_TIMEOUT = 15 * 60        # seconds the dash may spend installing
+WEB_UPDATE_BACK_TIMEOUT = 4 * 60            # seconds to wait for the unit after it reboots itself
 INTERNET_PROBE = ("api.github.com", 443)
 CONNECT_TIMEOUT = 8  # seconds
 HTTP_TIMEOUT = 30
@@ -3469,6 +3477,179 @@ echo "@@ic7_bin=$(ls -l /opt/IC7/bin/IC7 2>/dev/null | awk '{print $5}')"
         import shutil
         return shutil.which("ccrypt")
 
+    # -- firmware through the dash's own updater (firmware 6.05+) -------------
+    def web_update_status(self, timeout: float = 4) -> Optional[dict]:
+        """The dash app's update state from GET /update, e.g. {"enabled": true, "parked": true,
+        "state": "idle", "progress": 0, "message": ""}. None when the unit doesn't answer it
+        (firmware before 6.05 has no web updater; 5.5 has no web server at all)."""
+        try:
+            conn = http.client.HTTPConnection(self.host, WEB_UPDATE_PORT, timeout=timeout)
+            try:
+                conn.request("GET", WEB_UPDATE_PATH)
+                resp = conn.getresponse()
+                body = resp.read()
+            finally:
+                conn.close()
+        except (OSError, http.client.HTTPException):
+            return None
+        if resp.status != 200:
+            return None
+        try:
+            data = json.loads(body.decode("utf-8", errors="replace"))
+        except ValueError:
+            return None
+        return data if isinstance(data, dict) and "state" in data else None
+
+    def _wait_for_unit(self, timeout: float) -> bool:
+        """After the dash reboots itself: wait for SSH to answer again and reconnect."""
+        deadline = time.time() + timeout
+        time.sleep(10)                          # the unit takes a while to go down
+        while time.time() < deadline:
+            try:
+                socket.create_connection((self.host, self.port), timeout=3).close()
+            except OSError:
+                time.sleep(3)
+                continue
+            try:
+                self.connect()
+                return True
+            except Exception:                   # noqa: BLE001  (sshd up before the login works)
+                time.sleep(3)
+        return False
+
+    def install_firmware_web(self, archive_path: str, status: dict, on_step=lambda step: None) -> dict:
+        """
+        Firmware 6.05+: hand the package to the dash app's own updater, the same path as the
+        phone's UPDATE panel. The dash shows its update banner, takes one update at a time,
+        refuses while the car is moving or when /opt/IC7/webupdate_off exists, decrypts with its
+        own key, runs the package's run script and then reboots the unit by itself.
+          1. POST the zip to http://<unit>/update?name=<file name>
+          2. poll GET /update until "done" (or "failed" with the dash's reason)
+          3. wait for the unit to come back, reconnect SSH and read the new version
+        The unit has already rebooted: result['rebooted'] is True, so the caller must not reboot it.
+        """
+        name = os.path.basename(archive_path)
+        size = os.path.getsize(archive_path)
+        if not status.get("enabled", True):
+            raise RuntimeError("Updates over Wi-Fi are switched off on this unit (/opt/IC7/webupdate_off). "
+                               "Use a USB drive, or remove that file first.")
+        if not status.get("parked", True):
+            raise RuntimeError("The dash says the car is moving. Stop the car before updating.")
+        if status.get("state") in ("receiving", "installing", "done"):
+            raise RuntimeError("The dash is already busy with an update: " + (status.get("message") or status["state"]))
+
+        before = self.detect_layout()
+        display_before, _ = self._read_version()
+        self.log(f"Firmware package: {name}  ({size / 1024 / 1024:.1f} MB)")
+        self.log(f"Unit runs v{display_before or '?'} with the built-in web updater: "
+                 "the dash installs the package itself (no SSH unpacking).")
+        FILE_LOG.info("HTTP POST firmware %s -> http://%s%s (%d bytes)", archive_path, self.host, WEB_UPDATE_PATH, size)
+
+        # -- 1. upload ---------------------------------------------------------
+        on_step("upload")
+        self.log(f"Uploading {name} to http://{self.host}{WEB_UPDATE_PATH} ...")
+        query = urllib.parse.urlencode({"name": name})
+        conn = http.client.HTTPConnection(self.host, WEB_UPDATE_PORT, timeout=60)
+        sent = 0
+        try:
+            conn.putrequest("POST", f"{WEB_UPDATE_PATH}?{query}")
+            conn.putheader("Content-Type", "application/octet-stream")
+            conn.putheader("Content-Length", str(size))
+            conn.endheaders()
+            sent = 0
+            with open(archive_path, "rb") as fh:
+                while True:
+                    chunk = fh.read(64 * 1024)
+                    if not chunk:
+                        break
+                    conn.send(chunk)
+                    sent += len(chunk)
+                    self.progress(sent, size)
+            resp = conn.getresponse()
+            body = resp.read().decode("utf-8", errors="replace")
+            status_code = resp.status
+        except (OSError, http.client.HTTPException) as e:
+            # A refusal closes the connection while we're still sending; the dash keeps the reason.
+            # But once every byte has gone out, a reply that times out or a dropped connection doesn't mean
+            # it was refused — the dash may already be checking or installing it. Ask before saying so.
+            now = self.web_update_status() or {}
+            if sent >= size and now.get("state") in ("receiving", "installing", "done"):
+                self.log(f"  (no reply to the upload — {e} — but the dash reports '{now.get('state')}': carrying on)")
+                body, status_code = json.dumps(now), 200
+            else:
+                reason = now.get("message") or str(e)
+                raise RuntimeError(f"The dash didn't take the update: {reason.rstrip('.')}. Nothing was installed.")
+        finally:
+            conn.close()
+        try:
+            reply = json.loads(body)
+        except ValueError:
+            reply = {}
+        if not isinstance(reply, dict):
+            reply = {}
+        if status_code != 200:
+            reason = str(reply.get("error") or body.strip() or status_code)
+            raise RuntimeError(f"The dash refused the update: {reason.rstrip('.')}. Nothing was installed.")
+        self.log("Upload complete. " + (reply.get("message") or ""))
+
+        # -- 2. dash installs --------------------------------------------------
+        on_step("install")
+        self.log("The dash is installing the update — do not power off the unit ...")
+        deadline = time.time() + WEB_UPDATE_INSTALL_TIMEOUT
+        state, last_message = reply.get("state"), None
+        seen_installing = state == "installing"
+        silent_since = None
+        while time.time() < deadline:
+            current = self.web_update_status()
+            if current is None:
+                if seen_installing or state == "done":
+                    break                       # it rebooted before we saw "done"
+                # The upload was accepted, so a dash that stops answering is going down to reboot (a small
+                # package can install between two polls). 45 s of silence = rebooting; the version check after
+                # the reconnect tells whether the update took.
+                silent_since = silent_since or time.time()
+                if time.time() - silent_since > 45:
+                    self.log("  the dash stopped answering — rebooting")
+                    break
+                time.sleep(2)
+                continue
+            silent_since = None
+            state = current.get("state")
+            message = current.get("message") or ""
+            if message and message != last_message:
+                self.log(f"  dash: {message}")
+                last_message = message
+            if state == "failed":
+                raise RuntimeError(f"The dash's updater failed: {message}")
+            if state == "installing":
+                seen_installing = True
+            if state == "done":
+                break
+            if state == "idle" and seen_installing:
+                break                           # new app already up
+            time.sleep(1)
+        else:
+            raise RuntimeError("The dash was still installing after "
+                               f"{WEB_UPDATE_INSTALL_TIMEOUT // 60} minutes. Do not power off; check the dash.")
+
+        # -- 3. unit reboots by itself ----------------------------------------
+        on_step("verify")
+        self.log("Update installed. The unit is rebooting by itself; waiting for it to come back ...")
+        self.close()
+        if not self._wait_for_unit(WEB_UPDATE_BACK_TIMEOUT):
+            self.log("The unit didn't answer again in time. If this computer joined another Wi-Fi "
+                     "network during the reboot, rejoin the IC7's and check the version.")
+            return {"before": before, "after": "unknown", "version": None, "display": None, "rebooted": True}
+        after = self.detect_layout()
+        display, version = self._read_version() if after in ("v5", "both") else (None, None)
+        if display and display_before and display == display_before:
+            self.log(f"WARNING: the unit still reports v{display} after the update. If the package was a newer "
+                     "version, it didn't take — check the dash's update message.")
+        else:
+            self.log(f"Firmware installed. GARW device reports v{display or '?'} (was v{display_before or '?'}).")
+        return {"before": before, "after": after, "version": version, "display": display, "rebooted": True,
+                "unchanged": bool(display and display_before and display == display_before)}
+
     def install_firmware(self, archive_path: str, on_step=lambda step: None) -> dict:
         """
         Apply a GARW firmware package (a .zip holding <name>.tar.cpt, or the .tar.cpt itself):
@@ -3476,11 +3657,37 @@ echo "@@ic7_bin=$(ls -l /opt/IC7/bin/IC7 2>/dev/null | awk '{print $5}')"
           2. ccrypt -d -K <passphrase read from the GARW binary>   (on the unit; local ccrypt fallback)
           3. tar xf into /mnt, run /mnt/run (the package's own installer), sync
           4. verify /opt/IC7/bin/IC7 and report the new version
-        Caller reboots. Returns {'before': layout, 'after': layout, 'version': float|None}.
+        Caller reboots unless result['rebooted'] is set.
+        Returns {'before': layout, 'after': layout, 'version': float|None, 'display': str|None}.
+
+        Firmware 6.05+ has its own web updater: when the unit runs 6.05 or later and answers GET /update,
+        the package goes there instead (install_firmware_web), and the unit reboots by itself.
         """
         import shutil
         import tarfile
         import tempfile
+
+        # Firmware 6.05+ only (a unit whose version can't be read is judged by the endpoint alone), and the
+        # dash's own updater only takes the file under its real name (version*.zip / *.cpt).
+        fw_display, fw_number = self._read_version()
+        web_ok = fw_number is None or fw_number >= WEB_UPDATE_MIN_VERSION - 1e-9
+        if not web_ok:
+            self.log(f"Unit runs firmware v{fw_display} (the built-in web updater needs {WEB_UPDATE_MIN_VERSION:.2f}+): "
+                     "installing over SSH.")
+        elif not os.path.basename(archive_path).lower().startswith("version") and self.web_update_status() is not None:
+            self.log("This unit has the built-in web updater, but it only accepts packages under their original "
+                     "name (version….zip): installing over SSH instead.")
+        if web_ok and os.path.basename(archive_path).lower().startswith("version"):
+            if zipfile.is_zipfile(archive_path):
+                with zipfile.ZipFile(archive_path) as zf:
+                    cpts = [n for n in zf.namelist() if n.lower().endswith(".tar.cpt") and not n.startswith("__MACOSX")]
+                if len(cpts) != 1:
+                    raise RuntimeError(f"Expected exactly one .tar.cpt inside the zip, found {len(cpts)}: {cpts[:5]}")
+            status = self.web_update_status()
+            if status is not None:
+                return self.install_firmware_web(archive_path, status, on_step)
+            self.log(f"This unit doesn't answer the built-in web updater (firmware before {WEB_UPDATE_MIN_VERSION:.2f}): "
+                     "installing over SSH.")
 
         # -- unpack the outer zip locally ---------------------------------
         src = archive_path
@@ -7239,16 +7446,28 @@ def run_gui(initial_zip: Optional[str] = None):
                             "The stock installer leaves the old folder behind, but the tool treats "
                             "'both present' as an unexpected state.\n\nRemove /opt/Garw_IC7 now?"):
                         dev.remove_legacy_dir()
-                    info = dev.system_info()
-                    ui(fill_sys_tree, info)
-                    dev.reboot()
+                    if result.get("rebooted"):          # web updater: the unit has already rebooted
+                        if dev.client:
+                            ui(fill_sys_tree, dev.system_info())
+                    else:
+                        info = dev.system_info()
+                        ui(fill_sys_tree, info)
+                        dev.reboot()
                 ui(fw_step.configure, {"text": ""})
                 v = f"v{result['display']}" if result.get("display") else "v5+"
+                if result.get("after") == "unknown":
+                    msg = ("The dash installed the update and restarted, but the unit didn't answer again in time, "
+                           "so the new version couldn't be confirmed. Rejoin the GARW Wi-Fi and check System Info.")
+                elif result.get("unchanged"):
+                    msg = f"The unit restarted but still reports {v}. See the log for the dash's update message."
+                else:
+                    msg = f"Firmware updated to {v}.\n" + ("The unit has restarted." if result.get("rebooted")
+                                                          else "The unit is rebooting.")
 
                 def done():
                     fw_var.set("")            # clear the package path so it can't be run twice by accident
                     inspect_firmware("")
-                    messagebox.showinfo(APP_NAME, f"Firmware updated to {v}.\nThe unit is rebooting.", parent=root)
+                    messagebox.showinfo(APP_NAME, msg, parent=root)
                 ui(done)
             except Exception:
                 ui(lambda: fw_step.configure(text="✗ Update failed — see log. Do not power off; retry."))
@@ -9173,7 +9392,7 @@ def run_cli(args) -> int:
                 if result["after"] == "both" and confirm(
                         "Remove legacy folder?", f"Remove the old {LEGACY_DIR} left behind by the installer?"):
                     dev.remove_legacy_dir()
-                if do_reboot:
+                if do_reboot and not result.get("rebooted"):
                     dev.reboot()
                 log("Done.")
                 return 0
