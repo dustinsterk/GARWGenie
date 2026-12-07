@@ -110,7 +110,7 @@ except Exception as _e:  # pragma: no cover — not just ImportError: a broken d
     PARAMIKO_ERROR = f"{type(_e).__name__}: {_e}"
 
 APP_NAME = "GARW Genie"
-APP_VERSION = "6.2.2"
+APP_VERSION = "6.2.3"
 
 TARGET_SSID = "GARW"
 WIFI_PASSWORD = "garwicxX"      # the unit's own hotspot; editable in the header
@@ -3360,12 +3360,15 @@ echo "@@disk_mnt=$(df -k /mnt 2>/dev/null | tail -1)"
 echo "@@ip=$( (ip -4 addr show 2>/dev/null || ifconfig 2>/dev/null) | grep -o 'inet [0-9.]*' | grep -v 127.0.0.1 | awk '{print $2}' | tr '\n' ' ')"
 echo "@@mac=$( (cat /sys/class/net/wlan0/address || cat /sys/class/net/eth0/address) 2>/dev/null)"
 echo "@@ic7_running=$( (pidof IC7 || pgrep -x IC7) 2>/dev/null | wc -w)"
+echo "@@v4_running=$( (pidof Garw_IC7 || pgrep -x Garw_IC7) 2>/dev/null | wc -w)"
 echo "@@ccrypt=$(which ccrypt 2>/dev/null)"
 echo "@@dashes=$(ls -1 /opt/IC7/library 2>/dev/null | grep -v '^\.' | wc -l)"
-echo "@@qt_linked=$( (LD_TRACE_LOADED_OBJECTS=1 /opt/IC7/bin/IC7 2>/dev/null || ldd /opt/IC7/bin/IC7 2>/dev/null) | grep -m1 -o '/[^ ]*libQt5Core[^ ]*')"
+B=/opt/IC7/bin/IC7; [ -e "$B" ] || B=/opt/Garw_IC7/bin/Garw_IC7
+echo "@@qt_linked=$( (LD_TRACE_LOADED_OBJECTS=1 "$B" 2>/dev/null || ldd "$B" 2>/dev/null) | grep -m1 -o '/[^ ]*libQt5Core[^ ]*')"
 echo "@@qt_files=$(ls /usr/lib/libQt5Core.so.5.*.* /usr/lib/arm-linux-gnueabihf/libQt5Core.so.5.*.* /build/qt512/output/host/usr/arm-buildroot-linux-gnueabihf/sysroot/usr/lib/libQt5Core.so.5.*.* 2>/dev/null | tr '\n' ' ')"
 echo "@@qml_dir=$( (ls -d /usr/qml /usr/lib/qt/qml /build/qt512/output/host/usr/arm-buildroot-linux-gnueabihf/sysroot/usr/qml 2>/dev/null) | tr '\n' ' ')"
 echo "@@ic7_bin=$(ls -l /opt/IC7/bin/IC7 2>/dev/null | awk '{print $5}')"
+echo "@@v4_bin=$(ls -l /opt/Garw_IC7/bin/Garw_IC7 2>/dev/null | awk '{print $5}')"
 """
         rc, out, _ = self._run(script, timeout=40)
         raw = {}
@@ -3431,13 +3434,18 @@ echo "@@ic7_bin=$(ls -l /opt/IC7/bin/IC7 2>/dev/null | awk '{print $5}')"
                          if raw.get("layout_v5") == "1" else layout),
             ("Install layout", layout),
             ("Bootloader", raw.get("bootloader") or "—"),
-            ("GARW binary process", "running" if raw.get("ic7_running", "0") not in ("", "0") else "not running"),
-            ("Dashes in library", raw.get("dashes") or "0"),
+            ("GARW binary process", "running" if any(raw.get(k, "0") not in ("", "0") for k in ("ic7_running", "v4_running"))
+                                    else "not running"),
+            ("Dashes in library", (raw.get("dashes") or "0") if raw.get("layout_v5") == "1"
+                                  else "— (the dash library needs v5 firmware)"),
             ("OS", raw.get("os") or "—"),
             ("Kernel", f"{raw.get('kernel', '—')} ({raw.get('arch', '')})".strip()),
             ("Qt", qt_str),
             ("QML imports", raw.get("qml_dir", "").strip() or "—"),
-            ("GARW binary", f"{BINARY_PATH}  ({int(raw['ic7_bin']):,} bytes)" if raw.get("ic7_bin", "").isdigit() else BINARY_PATH),
+            # the binary this unit actually has: v5's /opt/IC7/bin/IC7, or v4's /opt/Garw_IC7/bin/Garw_IC7
+            ("GARW binary", f"{BINARY_PATH}  ({int(raw['ic7_bin']):,} bytes)" if raw.get("ic7_bin", "").isdigit()
+                            else f"{LEGACY_BINARY_PATH}  ({int(raw['v4_bin']):,} bytes)" if raw.get("v4_bin", "").isdigit()
+                            else "not found"),
             ("CPU", cpu),
             ("Cores / clock", f"{raw.get('cpu_cores', '?')} × {freq or raw.get('cpu_mhz') or '?'}"
                               + (f"  ·  {temp}" if temp else "")),
@@ -3712,6 +3720,7 @@ echo "@@ic7_bin=$(ls -l /opt/IC7/bin/IC7 2>/dev/null | awk '{print $5}')"
             if before == "none":
                 raise RuntimeError(f"Neither {BINARY_PATH} nor {LEGACY_DIR} found — refusing to flash an unknown device.")
             self.log(f"Unit layout before update: {before}")
+            _, v4_before, _ = self._run(f"stat -c '%s %Y' {_sq(LEGACY_BINARY_PATH)} 2>/dev/null")
             passphrase = self.read_firmware_passphrase(before)
 
             # -- where to decrypt --------------------------------------------
@@ -3809,6 +3818,18 @@ echo "@@ic7_bin=$(ls -l /opt/IC7/bin/IC7 2>/dev/null | awk '{print $5}')"
             on_step("verify")
             after = self.detect_layout()
             display, version = self._read_version() if after in ("v5", "both") else (None, None)
+            if after == "v4" and before == "v4":
+                # A v4 package (e.g. 4.55) updates the v4 app in /opt/Garw_IC7 and never creates /opt/IC7: that's
+                # success, as long as the v4 binary was actually replaced. (v4 has no version.txt to read.)
+                _, v4_after, _ = self._run(f"stat -c '%s %Y' {_sq(LEGACY_BINARY_PATH)} 2>/dev/null")
+                m = re.search(r"version[_ -]?v?(\d+(?:\.\d+)+)", os.path.basename(archive_path), re.I)
+                pkg_ver = m.group(1) if m else None
+                if v4_after.strip() and v4_after.strip() == v4_before.strip():
+                    self.log(f"WARNING: {LEGACY_BINARY_PATH} wasn't changed by the installer — check the log above.")
+                self.log(f"Firmware installed. The unit is on v4 firmware ({LEGACY_DIR})"
+                         + (f", package {pkg_ver}" if pkg_ver else "") + ". To reach v5, install the v4 → v5 package next.")
+                return {"before": before, "after": after, "version": None, "display": pkg_ver, "v4": True,
+                        "unchanged": bool(v4_after.strip() and v4_after.strip() == v4_before.strip())}
             if after not in ("v5", "both"):
                 raise RuntimeError(f"After running the installer {BINARY_PATH} is still missing (layout: {after}).")
             self.log(f"Firmware installed. Layout: {before} → {after}; GARW device reports "
@@ -7456,10 +7477,15 @@ def run_gui(initial_zip: Optional[str] = None):
                         ui(fill_sys_tree, info)
                         dev.reboot()
                 ui(fw_step.configure, {"text": ""})
-                v = f"v{result['display']}" if result.get("display") else "v5+"
+                v = f"v{result['display']}" if result.get("display") else ("v4" if result.get("v4") else "v5+")
                 if result.get("after") == "unknown":
                     msg = ("The dash installed the update and restarted, but the unit didn't answer again in time, "
                            "so the new version couldn't be confirmed. Rejoin the GARW Wi-Fi and check System Info.")
+                elif result.get("v4"):
+                    msg = ("The installer ran, but the v4 app wasn't replaced — see the log.\nThe unit is rebooting."
+                           if result.get("unchanged") else
+                           f"Firmware updated to {v} (v4 firmware).\nThe unit is rebooting.\n\n"
+                           "To reach v5, install the v4 → v5 package next.")
                 elif result.get("unchanged"):
                     msg = f"The unit restarted but still reports {v}. See the log for the dash's update message."
                 else:
