@@ -110,7 +110,7 @@ except Exception as _e:  # pragma: no cover — not just ImportError: a broken d
     PARAMIKO_ERROR = f"{type(_e).__name__}: {_e}"
 
 APP_NAME = "GARW Genie"
-APP_VERSION = "6.2.3"
+APP_VERSION = "6.2.4"
 
 TARGET_SSID = "GARW"
 WIFI_PASSWORD = "garwicxX"      # the unit's own hotspot; editable in the header
@@ -4086,6 +4086,85 @@ OS_SETTINGS_HOLD_S = 3.0   # hold Left or Right this long to enter the OS main s
 SETTINGS_FLIP_S = 2.0      # after saving a settings file: Right, wait this long, Left (dash re-reads its file)
 
 
+# Newer firmware serves its own controller page from the dash app's web server (the same server as the
+# /update firmware updater). The Controller tab can open that page instead of using the UDP pad.
+WEB_CONTROLLER_PATH = "/"
+WEB_CONTROLLER_SIZE = (440, 860)   # a phone-shaped window: the page is made for phones
+
+
+def web_controller_url(host: str) -> str:
+    return f"http://{host}{WEB_CONTROLLER_PATH}"
+
+
+def probe_web_controller(host: str, timeout: float = 3) -> Optional[str]:
+    """The page's <title> ('' when it has none) if the unit serves a web page at /, else None
+    (older firmware, unit not reachable, or not a GARW)."""
+    try:
+        conn = http.client.HTTPConnection(host, WEB_UPDATE_PORT, timeout=timeout)
+        try:
+            conn.request("GET", WEB_CONTROLLER_PATH)
+            resp = conn.getresponse()
+            body = resp.read(256 * 1024)
+            ctype = resp.getheader("Content-Type") or ""
+        finally:
+            conn.close()
+    except (OSError, http.client.HTTPException):
+        return None
+    text = body.decode("utf-8", errors="replace")
+    if resp.status != 200 or ("html" not in ctype.lower() and "<html" not in text[:2000].lower()):
+        return None
+    m = re.search(r"<title[^>]*>(.*?)</title>", text, re.I | re.S)
+    return re.sub(r"\s+", " ", m.group(1)).strip() if m else ""
+
+
+WEB_CONTROLLER_NO_VIEWER = 3       # exit code: no web view on this computer, the parent opens the browser
+
+
+def run_web_controller(url: str) -> int:
+    """The unit's web controller in its own window (a second process, like the Lap Analysis window).
+    Uses the system's own web view through pywebview (WebKit on macOS, Edge WebView2 on Windows, GTK/Qt on
+    Linux), else Qt WebEngine when installed. Exits WEB_CONTROLLER_NO_VIEWER when neither works."""
+    log_path = LOG_DIR / "web_controller.log"
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        fh = open(log_path, "a", encoding="utf-8", errors="replace", buffering=1)
+        if sys.stdout is None or getattr(sys, "frozen", False):
+            sys.stdout = fh
+        if sys.stderr is None or getattr(sys, "frozen", False):
+            sys.stderr = fh
+    except OSError:
+        pass
+    title = f"GARW Controller — {urllib.parse.urlsplit(url).hostname or url}"
+    w, h = WEB_CONTROLLER_SIZE
+    print(f"{datetime.now():%Y-%m-%d %H:%M:%S}  web controller {url}", flush=True)
+    try:
+        import webview                                  # pywebview
+        webview.create_window(title, url, width=w, height=h, min_size=(320, 480), text_select=False)
+        print("opening the window with pywebview", flush=True)
+        webview.start(private_mode=True)
+        return 0
+    except ImportError:
+        print("pywebview isn't installed", flush=True)
+    except Exception as e:                              # noqa: BLE001  (no WebView2 runtime, no GTK/Qt backend …)
+        print(f"pywebview couldn't open a window: {e!r}", flush=True)
+    try:
+        from PySide6 import QtCore, QtWidgets
+        from PySide6.QtWebEngineWidgets import QWebEngineView
+        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv)
+        view = QWebEngineView()
+        view.setWindowTitle(title)
+        view.resize(w, h)
+        view.load(QtCore.QUrl(url))
+        view.show()
+        print("window open (Qt WebEngine)", flush=True)
+        return app.exec()
+    except ImportError:
+        print("Qt WebEngine isn't installed", flush=True)
+    except Exception as e:                              # noqa: BLE001
+        print(f"Qt WebEngine couldn't open a window: {e!r}", flush=True)
+    return WEB_CONTROLLER_NO_VIEWER
+
+
 class Controller:
     """
     Background sender for the IC7's UDP button protocol.
@@ -7891,14 +7970,25 @@ def run_gui(initial_zip: Optional[str] = None):
         for c in w.winfo_children():
             _ctl_bind_wheel(c)
 
-    ttk.Label(ctl_body, style="Muted.TLabel", wraplength=420, justify="left",
+    # Which controller: the built-in UDP pad (every firmware) or the unit's own web controller page (newer firmware)
+    ctl_mode = tk.StringVar(value=cfg.get("controller_mode") if cfg.get("controller_mode") in ("pad", "web") else "pad")
+    mode_row = ttk.Frame(ctl_body)
+    mode_row.grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 12))
+    ttk.Label(mode_row, text="Controller:").pack(side="left", padx=(0, 8))
+    ttk.Radiobutton(mode_row, text="Built-in pad (works with every firmware)", variable=ctl_mode,
+                    value="pad").pack(side="left")
+    ttk.Radiobutton(mode_row, text="The unit's web controller (newer firmware)", variable=ctl_mode,
+                    value="web").pack(side="left", padx=(14, 0))
+
+    ctl_desc = ttk.Label(ctl_body, style="Muted.TLabel", wraplength=420, justify="left",
               text=f"Drives the dash over Wi-Fi exactly like the old phone app: UDP to {HOST}:{CONTROL_PORT}. "
                    "Click the pad or use the keyboard while this tab is showing — arrow keys move, "
                    "S opens GARW settings, L / R hold Left / Right for 3 s to enter the OS main settings, "
-                   "Esc releases everything.").grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 12))
+                   "Esc releases everything.")
+    ctl_desc.grid(row=1, column=0, columnspan=2, sticky="w", pady=(0, 12))
 
     pad = ttk.Frame(ctl_body)
-    pad.grid(row=1, column=0, sticky="n", padx=(20, 40))
+    pad.grid(row=2, column=0, sticky="n", padx=(20, 40))
     pad_btns = {}
     for name, glyph, r, c in (("up", "▲", 0, 1), ("left", "◀", 1, 0), ("right", "▶", 1, 2), ("down", "▼", 2, 1)):
         b = ttk.Button(pad, text=glyph, style="Pad.TButton", takefocus=False)
@@ -7908,7 +7998,7 @@ def run_gui(initial_zip: Optional[str] = None):
     centre.grid(row=1, column=1)
 
     seq = ttk.Frame(ctl_body)
-    seq.grid(row=2, column=0, sticky="n", padx=(20, 40), pady=(14, 0))
+    seq.grid(row=3, column=0, sticky="n", padx=(20, 40), pady=(14, 0))
     s_btn = ttk.Button(seq, text="S  ·  GARW settings", takefocus=False)
     s_btn.pack(fill="x", pady=2)
     holdl_btn = ttk.Button(seq, text=f"L  ·  hold ◀ {OS_SETTINGS_HOLD_S:g} s  (OS settings)", takefocus=False)
@@ -7919,7 +8009,7 @@ def run_gui(initial_zip: Optional[str] = None):
     cancel_btn.pack(fill="x", pady=(8, 2))
 
     opts = ttk.Frame(ctl_body)
-    opts.grid(row=1, column=1, rowspan=2, sticky="nw")
+    opts.grid(row=2, column=1, rowspan=2, sticky="nw")
     ctl_active = tk.BooleanVar(value=False)
     ttk.Checkbutton(opts, text="Controller active (sends heartbeat)", variable=ctl_active).pack(anchor="w")
     ttk.Label(opts, style="Muted.TLabel", text="While ▲ / ▼ is held:").pack(anchor="w", pady=(12, 2))
@@ -7941,6 +8031,104 @@ def run_gui(initial_zip: Optional[str] = None):
               text="The unit keeps the last button state until the next packet, so the tool sends "
                    "'no button' every 200 ms while idle — a lost release can never leave a key stuck.").pack(
         anchor="w", pady=(14, 0))
+
+    # -- web controller panel (shown instead of the pad) --
+    web_panel = ttk.Frame(ctl_body)
+    ttk.Label(web_panel, style="Muted.TLabel", wraplength=520, justify="left",
+              text=f"Newer firmware has its own controller page at {web_controller_url(HOST)}. GARW Genie opens it "
+                   "in a window of its own, so the buttons always match what the firmware offers. The built-in pad "
+                   "stays off meanwhile, so the two never send at once.").pack(anchor="w")
+    web_btns = ttk.Frame(web_panel)
+    web_btns.pack(anchor="w", pady=(12, 0))
+    web_open_btn = ttk.Button(web_btns, text="Open web controller", style="Accent.TButton")
+    web_open_btn.pack(side="left")
+    web_browser_btn = ttk.Button(web_btns, text="Open in browser")
+    web_browser_btn.pack(side="left", padx=(8, 0))
+    web_check_btn = ttk.Button(web_btns, text="Check again")
+    web_check_btn.pack(side="left", padx=(8, 0))
+    web_status = ttk.Label(web_panel, style="Muted.TLabel", wraplength=520, justify="left", text="")
+    web_status.pack(anchor="w", pady=(10, 0))
+    web_state = {"proc": None, "probing": False}
+
+    def web_probe():
+        if web_state["probing"]:
+            return
+        web_state["probing"] = True
+        web_status.configure(text=f"Looking for the web controller at {web_controller_url(HOST)} …")
+
+        def work():
+            title = probe_web_controller(HOST)
+            web_state["probing"] = False
+            if title is None:
+                txt = (f"No web controller answered at {web_controller_url(HOST)}. It needs newer firmware, and this "
+                       "computer must be on the GARW Wi-Fi. On older firmware use the built-in pad.")
+            else:
+                txt = "Web controller found" + (f" — “{title}”." if title else ".")
+            ui(web_status.configure, {"text": txt})
+        threading.Thread(target=work, daemon=True).start()
+
+    def web_open_browser():
+        import webbrowser
+        webbrowser.open(web_controller_url(HOST))
+        log(f"Controller: opened {web_controller_url(HOST)} in the browser.")
+
+    def web_open():
+        p = web_state["proc"]
+        if p is not None and p.poll() is None:
+            log("Controller: the web controller window is already open.")
+            return
+        url = web_controller_url(HOST)
+        cmd = [sys.executable] + ([] if getattr(sys, "frozen", False) else [os.path.abspath(__file__)]) \
+            + ["--web-controller", url]
+        env = dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1")     # independent copy (see Lap Analysis)
+        extra = {}
+        if platform.system() == "Windows":           # a normal first window (see the Lap Analysis launch)
+            si = subprocess.STARTUPINFO()
+            si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            si.wShowWindow = 1
+            extra["startupinfo"] = si
+        try:
+            p = subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, **extra)
+        except Exception as e:                       # noqa: BLE001
+            log(f"Controller: couldn't start the web controller window ({e}) — opening the browser instead.")
+            web_open_browser()
+            return
+        web_state["proc"] = p
+        log(f"Controller: opening the web controller ({url}) …")
+
+        def watch():
+            rc = p.wait()
+            if rc == WEB_CONTROLLER_NO_VIEWER:
+                log("Controller: no web view on this computer (see Logs → web_controller.log) — "
+                    "opening the browser instead.")
+                ui(web_open_browser)
+        threading.Thread(target=watch, daemon=True).start()
+
+    web_open_btn.configure(command=web_open)
+    web_browser_btn.configure(command=web_open_browser)
+    web_check_btn.configure(command=web_probe)
+
+    def apply_ctl_mode(*_):
+        web = ctl_mode.get() == "web"
+        for w in (ctl_desc, pad, seq, opts):
+            if web:
+                w.grid_remove()
+            else:
+                w.grid()
+        if web:
+            web_panel.grid(row=1, column=0, columnspan=2, sticky="nw")
+        else:
+            web_panel.grid_remove()
+        if cfg.get("controller_mode") != ctl_mode.get():
+            cfg["controller_mode"] = ctl_mode.get()
+            try:
+                save_config(cfg)
+            except OSError:
+                pass
+        if nb.select() == str(tab_ctl):              # switching while the tab is showing
+            on_tab_changed()
+    ctl_mode.trace_add("write", apply_ctl_mode)
 
     _ctl_bind_wheel(ctl_canvas)
     _ctl_bind_wheel(ctl_body)
@@ -8055,15 +8243,21 @@ def run_gui(initial_zip: Optional[str] = None):
             if ms > 300:
                 FILE_LOG.info("tab '%s' took %.0f ms to show", name, ms)
         root.after_idle(shown)
-        active = nb.select() == str(tab_ctl)
+        shown = nb.select() == str(tab_ctl)
+        active = shown and ctl_mode.get() == "pad"   # the web controller drives the unit itself
         ctl_state["active"] = active
-        if active:
+        if shown and not active:
+            ctl_active.set(False)
+            ctl_cancel()
+            web_probe()
+        elif active:
             ctl_active.set(True)
             tab_ctl.focus_set()
         else:
             ctl_active.set(False)
             ctl_cancel()
     nb.bind("<<NotebookTabChanged>>", on_tab_changed, add="+")
+    apply_ctl_mode()
 
     def ctl_tick():
         ctl.enabled = bool(ctl_active.get())
@@ -9974,6 +10168,9 @@ def main(argv=None):
     if "--self-check" in a:
         rest = a[a.index("--self-check") + 1:]
         return self_check(rest[0] if rest and not rest[0].startswith("-") else None)
+    if "--web-controller" in a:                     # second process started by the Controller tab
+        rest = a[a.index("--web-controller") + 1:]
+        return run_web_controller(rest[0] if rest and not rest[0].startswith("-") else web_controller_url(HOST))
     if "--lap-analysis" in a:                       # second process started by the Lap Analysis tab
         rest = a[a.index("--lap-analysis") + 1:]
         return run_lap_analysis(rest[0] if rest and not rest[0].startswith("-") else None)

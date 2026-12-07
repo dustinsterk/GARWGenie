@@ -48,6 +48,7 @@ pyinstaller --noconfirm --clean \
   --collect-all cryptography \
   --collect-all bcrypt \
   --collect-all nacl \
+  --collect-all webview \
   --collect-submodules lapanalysis \
   --collect-submodules pyqtgraph \
   --hidden-import PySide6.QtMultimedia \

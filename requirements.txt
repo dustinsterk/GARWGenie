@@ -16,3 +16,6 @@ PySide6>=6.5,!=6.12.0; python_version < "3.12"
 PySide6>=6.5; python_version >= "3.12"
 pyqtgraph>=0.13
 PyOpenGL>=3.1
+# Controller tab: the unit's web controller opens in a window of its own through the system web view
+# (WebKit on macOS, Edge WebView2 on Windows). Without it the page opens in the browser instead.
+pywebview>=5; sys_platform == "darwin" or sys_platform == "win32"
