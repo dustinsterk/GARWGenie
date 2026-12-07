@@ -1085,6 +1085,96 @@ def join_wifi(ssid: str, password: str, log=None) -> Tuple[bool, str]:
         return False, str(e)
 
 
+# -- "Open SSH": a terminal on this computer, logged in to the unit ------------------------------------
+# The unit's host key changes with every firmware reflash, and its old dropbear may only offer ssh-rsa host keys
+# (switched off by default in OpenSSH 8.8+): don't remember the key, and accept ssh-rsa.
+SSH_TERMINAL_OPTS = ["-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile={null}",
+                     "-o", "HostKeyAlgorithms=+ssh-rsa", "-o", "LogLevel=ERROR"]
+
+
+def _ssh_args(host: str, port: int, user: str, null: str) -> List[str]:
+    return [o.format(null=null) for o in SSH_TERMINAL_OPTS] + ["-p", str(port), f"{user}@{host}"]
+
+
+def _expect_script(host: str, port: int, user: str, password: str) -> str:
+    """A one-use expect script that logs in with the password, hands the session over, and deletes itself
+    as soon as it has started (the password is never on a command line)."""
+    def tcl(v: str) -> str:                     # a Tcl double-quoted word, nothing substituted
+        return '"' + "".join("\\" + c if c in '\\"$[]{}' else c for c in v) + '"'
+    args = " ".join(tcl(a) for a in _ssh_args(host, port, user, "/dev/null"))
+    fd, path = tempfile.mkstemp(prefix="garw_ssh_", suffix=".exp")
+    with os.fdopen(fd, "w") as fh:
+        fh.write("set timeout 20\n"
+                 "file delete [info script]\n"
+                 f"set pw {tcl(password)}\n"
+                 f"spawn ssh {args}\n"
+                 "expect {\n"
+                 "  -re {(?i)password:} { send -- \"$pw\\r\" }\n"
+                 "  timeout { puts \"\\nNo password prompt from the unit.\" }\n"
+                 "  eof { exit 1 }\n"
+                 "}\n"
+                 "interact\n")
+    os.chmod(path, 0o600)
+    return path
+
+
+def open_ssh_terminal(host: str, port: int, user: str, password: str) -> Tuple[str, bool]:
+    """Open a terminal window on this computer with an SSH session to the unit.
+    Returns (what happened, password_needs_pasting). macOS: Terminal + expect (built in), so it logs straight
+    in. Windows: Windows' own ssh in a cmd window (logs straight in on Windows 11; the caller also puts the
+    password on the clipboard for older ssh that asks in the window). Linux: the desktop's terminal, with sshpass or expect if installed."""
+    ssh = shutil.which("ssh")
+    if sys.platform == "darwin":
+        if shutil.which("expect"):
+            cmd = f"expect {_sq(_expect_script(host, port, user, password))}"
+            paste = False
+        else:
+            cmd = "ssh " + " ".join(_sq(a) for a in _ssh_args(host, port, user, "/dev/null"))
+            paste = True
+        script = f'tell application "Terminal" to do script "{cmd.replace(chr(92), chr(92) * 2).replace(chr(34), chr(92) + chr(34))}"'
+        subprocess.Popen(["osascript", "-e", script, "-e", 'tell application "Terminal" to activate'])
+        return f"Opened Terminal: ssh {user}@{host}", paste
+    if os.name == "nt":
+        ssh = ssh or next((p for p in (os.path.expandvars(r"%SystemRoot%\System32\OpenSSH\ssh.exe"),) if os.path.isfile(p)), None)
+        if not ssh:
+            raise RuntimeError("No SSH client found. Turn on Windows' own one (Settings → System → Optional features → "
+                               "OpenSSH Client), then try again.")
+        # Windows' ssh can't take a password on the command line, but asks an SSH_ASKPASS helper when told to
+        # (OpenSSH 8.4+, Windows 11). The helper just prints a temp file; both are removed a minute later.
+        # Older Windows ignores this and asks in the window: the caller puts the password on the clipboard.
+        tmp = tempfile.mkdtemp(prefix="garw_ssh_")
+        pwfile, helper = os.path.join(tmp, "pw.txt"), os.path.join(tmp, "askpass.cmd")
+        with open(pwfile, "w", encoding="utf-8", newline="") as fh:
+            fh.write(password)
+        with open(helper, "w", encoding="utf-8", newline="\r\n") as fh:
+            fh.write(f'@type "{pwfile}"\n')
+        threading.Timer(60, shutil.rmtree, args=(tmp, True)).start()
+        env = dict(os.environ, SSH_ASKPASS=helper, SSH_ASKPASS_REQUIRE="force")
+        args = subprocess.list2cmdline([ssh] + _ssh_args(host, port, user, "NUL"))
+        subprocess.Popen(f'start "GARW SSH {user}@{host}" cmd /s /k "{args}"', shell=True, env=env)
+        return f"Opened a command window: ssh {user}@{host}", True
+    # Linux and others
+    if not ssh:
+        raise RuntimeError("No ssh command found on this computer (install openssh-client).")
+    if shutil.which("sshpass"):
+        fd, pwfile = tempfile.mkstemp(prefix="garw_ssh_")
+        with os.fdopen(fd, "w") as fh:
+            fh.write(password)
+        inner = f"sshpass -f {_sq(pwfile)} ssh " + " ".join(_sq(a) for a in _ssh_args(host, port, user, "/dev/null"))
+        inner = f"(sleep 5; rm -f {_sq(pwfile)}) & {inner}"
+        paste = False
+    elif shutil.which("expect"):
+        inner, paste = f"expect {_sq(_expect_script(host, port, user, password))}", False
+    else:
+        inner, paste = "ssh " + " ".join(_sq(a) for a in _ssh_args(host, port, user, "/dev/null")), True
+    for term, flag in (("x-terminal-emulator", "-e"), ("gnome-terminal", "--"), ("konsole", "-e"),
+                       ("xfce4-terminal", "-x"), ("xterm", "-e")):
+        if shutil.which(term):
+            subprocess.Popen([term, flag, "sh", "-c", inner + "; exec $SHELL"])
+            return f"Opened {term}: ssh {user}@{host}", paste
+    raise RuntimeError("No terminal program found (tried x-terminal-emulator, gnome-terminal, konsole, xfce4-terminal, xterm).")
+
+
 def apply_credentials(user: Optional[str], password: Optional[str]) -> None:
     """Make the configured unit login the default for every new IC7Device."""
     global USERNAME, PASSWORD
@@ -3292,6 +3382,60 @@ class IC7Device:
         if out.strip() != str(size):
             raise RuntimeError(f"Size mismatch after upload ({out.strip()} vs {size} bytes) — try again.")
         self.log(f"Uploaded {fname} ({size:,} bytes, verified).")
+        return remote
+
+    # -- any file to any folder (Boot & Logo tab: "Upload a file") ---------------------------------
+    #: never written to: kernel / device pseudo-filesystems
+    NO_UPLOAD_DIRS = ("/proc", "/sys", "/dev", "/run")
+
+    def list_remote_dirs(self, path: str) -> List[str]:
+        """Names of the folders directly inside `path` on the unit, sorted (hidden ones left out)."""
+        import stat as _stat
+        sftp = self.client.open_sftp()
+        try:
+            return sorted((a.filename for a in sftp.listdir_attr(path)
+                           if _stat.S_ISDIR(a.st_mode or 0) and not a.filename.startswith(".")), key=str.lower)
+        finally:
+            sftp.close()
+
+    def upload_file_to(self, local_path: str, remote_dir: str, name: Optional[str] = None) -> str:
+        """Copy one local file, unchanged, into remote_dir on the unit (staged as a hidden file, then renamed
+        into place, size checked). Creates the folder after asking; asks before replacing a file."""
+        name = name or os.path.basename(local_path)
+        remote_dir = "/" + remote_dir.strip().strip("/") if remote_dir.strip() not in ("", "/") else "/"
+        if "/" in name or name in ("", ".", "..") or "\0" in name:
+            raise RuntimeError(f"Bad file name: {name!r}")
+        if any(remote_dir == d or remote_dir.startswith(d + "/") for d in self.NO_UPLOAD_DIRS) or ".." in remote_dir.split("/"):
+            raise RuntimeError(f"Uploading into {remote_dir} isn't allowed.")
+        remote = f"{remote_dir.rstrip('/')}/{name}"
+        tmp = f"{remote_dir.rstrip('/')}/.{name}.uploading"
+        if not self._remote_exists(remote_dir):
+            if not self.confirm("Create folder?", f"{remote_dir} doesn't exist on the device.\n\nCreate it and upload {name} there?"):
+                raise UploadAborted("Upload cancelled — nothing was changed on the unit.")
+            rc, _, err = self._run(f"mkdir -p {_sq(remote_dir)}")
+            if rc != 0:
+                raise RuntimeError(f"Couldn't create {remote_dir}: {err.strip()}")
+        rc, out, _ = self._run(f"[ -d {_sq(remote)} ] && echo DIR; [ -f {_sq(remote)} ] && echo FILE; true")
+        if "DIR" in out:
+            raise RuntimeError(f"{remote} is a folder on the device — pick another name or folder.")
+        if "FILE" in out and not self.confirm("Replace file on the device?",
+                                              f"{remote} already exists on the device.\n\nReplace it with\n{local_path}?"):
+            raise UploadAborted(f"Upload cancelled — {remote} unchanged.")
+        size = os.path.getsize(local_path)
+        self.log(f"Uploading {local_path} → {remote}  ({size:,} bytes)")
+        FILE_LOG.debug("SFTP put %s -> %s", local_path, remote)
+        sftp = self.client.open_sftp()
+        try:
+            sftp.put(local_path, tmp, callback=lambda done, total: self.progress(done, total or 1))
+        finally:
+            sftp.close()
+        rc, out, err = self._run(f"mv {_sq(tmp)} {_sq(remote)} && chmod a+r {_sq(remote)} && sync && wc -c < {_sq(remote)}")
+        if rc != 0:
+            self._run(f"rm -f {_sq(tmp)}")
+            raise RuntimeError(f"Failed to write {remote}: {err.strip()}")
+        if out.strip() != str(size):
+            raise RuntimeError(f"Size mismatch after upload ({out.strip()} vs {size} bytes) — try again.")
+        self.log(f"Uploaded {name} ({size:,} bytes, verified) to {remote_dir}.")
         return remote
 
     def upload_configs(self, local_paths: List[str]) -> List[str]:
@@ -7332,6 +7476,173 @@ def run_gui(initial_zip: Optional[str] = None):
         r["save"].configure(command=lambda k=key: asset_save_current(k))
         r["entry"].bind("<Return>", lambda e, k=key: asset_inspect(k))
         r["entry"].bind("<FocusOut>", lambda e, k=key: asset_inspect(k))
+    # -- any file, to a folder the user picks (custom dash images, logos, fonts …) --
+    any_box = ttk.LabelFrame(tab_assets, text="  Upload a file — any file, to a folder you choose on the device  ",
+                             padding=(8, 0, 8, 6))
+    any_box.grid(row=len(DEVICE_ASSETS) + 2, column=0, sticky="ew", pady=(12, 4))
+    any_box.columnconfigure(1, weight=1)
+    any_file_var = tk.StringVar()
+    any_dir_var = tk.StringVar(value=cfg.get("any_upload_dir") or LIBRARY_DIR)
+    ttk.Label(any_box, text="File").grid(row=0, column=0, sticky="w", pady=(4, 0))
+    any_file_ent = ttk.Entry(any_box, textvariable=any_file_var)
+    any_file_ent.grid(row=0, column=1, sticky="ew", padx=(8, 0), pady=(4, 0))
+    any_browse_btn = ttk.Button(any_box, text="Browse…")
+    any_browse_btn.grid(row=0, column=2, sticky="ew", padx=(6, 0), pady=(4, 0))
+    ttk.Label(any_box, text="Device folder").grid(row=1, column=0, sticky="w", pady=(4, 0))
+    any_dir_ent = ttk.Entry(any_box, textvariable=any_dir_var)
+    any_dir_ent.grid(row=1, column=1, sticky="ew", padx=(8, 0), pady=(4, 0))
+    any_choose_btn = ttk.Button(any_box, text="Choose on device…")
+    any_choose_btn.grid(row=1, column=2, sticky="ew", padx=(6, 0), pady=(4, 0))
+    any_up_btn = ttk.Button(any_box, text="Upload", style="Accent.TButton")
+    any_up_btn.grid(row=1, column=3, sticky="ew", padx=(6, 0), pady=(4, 0))
+    any_info = ttk.Label(any_box, style="Muted.TLabel", wraplength=720, justify="left")
+    any_info.grid(row=2, column=0, columnspan=4, sticky="w", pady=(4, 0))
+    ANY_HINT = (f"Copied exactly as it is (no conversion), keeping its name. For example an image for your own dash: "
+                f"{LIBRARY_DIR}/MyDash/images.")
+
+    def any_dir_note(*_):
+        d = "/" + any_dir_var.get().strip().strip("/")
+        parts = d.split("/")
+        inside_dash = d.startswith(LIBRARY_DIR + "/") and len(parts) > len(LIBRARY_DIR.split("/"))
+        any_info.configure(
+            text=(f"Note: {LIBRARY_DIR}/{parts[len(LIBRARY_DIR.split('/'))]} is a dash folder — it's replaced when that "
+                  "dash is installed or updated, which removes files added here. Keep a copy, or put the file in its "
+                  "own folder and point the dash at it." if inside_dash else ANY_HINT),
+            style="Warn.TLabel" if inside_dash else "Muted.TLabel")
+    any_dir_var.trace_add("write", any_dir_note)
+    any_dir_note()
+
+    def any_browse():
+        path = filedialog.askopenfilename(title="File to upload to the device", parent=root)
+        if path:
+            any_file_var.set(path)
+
+    def any_choose_dir():
+        """Browse the device's folders and pick one (one SSH session for the life of the dialog)."""
+        dev = IC7Device(log, confirm)
+        try:
+            dev.connect()
+        except Exception as e:                      # noqa: BLE001
+            messagebox.showerror(APP_NAME, f"Couldn't connect to the GARW device at {HOST}:\n\n{e}", parent=root)
+            return
+        dlg = tk.Toplevel(root)
+        dlg.title("Choose a folder on the device")
+        dlg.configure(bg=P["bg"])
+        dlg.transient(root)
+        dlg.geometry(f"+{root.winfo_rootx() + 200}+{root.winfo_rooty() + 140}")
+        frm = ttk.Frame(dlg, padding=12)
+        frm.pack(fill="both", expand=True)
+        cur = {"path": "/"}
+        path_lbl = ttk.Label(frm, font=mono)
+        path_lbl.grid(row=0, column=0, columnspan=4, sticky="w")
+        lb = tk.Listbox(frm, height=14, width=48, activestyle="none", bg=P["field"], fg=P["text"],
+                        selectbackground=P["sel"], highlightthickness=0, relief="flat", font=mono)
+        lb.grid(row=1, column=0, columnspan=4, sticky="nsew", pady=(6, 0))
+        frm.rowconfigure(1, weight=1)
+        frm.columnconfigure(0, weight=1)
+
+        def load(path: str) -> bool:
+            try:
+                names = dev.list_remote_dirs(path)
+            except Exception as e:                  # noqa: BLE001
+                messagebox.showerror(APP_NAME, f"Can't open {path} on the device: {e}", parent=dlg)
+                return False
+            cur["path"] = path
+            path_lbl.configure(text=path)
+            lb.delete(0, "end")
+            if path != "/":
+                lb.insert("end", "..")
+            for n in names:
+                lb.insert("end", n + "/")
+            return True
+
+        def enter(_e=None):
+            sel = lb.curselection()
+            if not sel:
+                return
+            name = lb.get(sel[0])
+            if name == "..":
+                load(cur["path"].rsplit("/", 1)[0] or "/")
+            else:
+                load(cur["path"].rstrip("/") + "/" + name.rstrip("/"))
+
+        def new_folder():
+            name = ask_string(root, tk, ttk, "New folder", f"New folder inside {cur['path']}:")
+            if not name:
+                return
+            name = name.strip().strip("/")
+            if not name or "/" in name or name in (".", ".."):
+                messagebox.showerror(APP_NAME, "Use a plain folder name (no slashes).", parent=dlg)
+                return
+            target = cur["path"].rstrip("/") + "/" + name
+            rc, _, err = dev._run(f"mkdir -p {_sq(target)}")
+            if rc != 0:
+                messagebox.showerror(APP_NAME, f"Couldn't create {target}: {err.strip()}", parent=dlg)
+                return
+            log(f"Created folder {target} on the device.")
+            load(target)
+
+        def close():
+            dev.close()
+            dlg.destroy()
+
+        def use():
+            any_dir_var.set(cur["path"])
+            close()
+        btns = ttk.Frame(frm)
+        btns.grid(row=2, column=0, columnspan=4, sticky="ew", pady=(10, 0))
+        ttk.Button(btns, text="Up", command=lambda: load(cur["path"].rsplit("/", 1)[0] or "/")).pack(side="left")
+        ttk.Button(btns, text="New folder…", command=new_folder).pack(side="left", padx=(6, 0))
+        ttk.Button(btns, text="Cancel", command=close).pack(side="right")
+        ttk.Button(btns, text="Use this folder", style="Accent.TButton", command=use).pack(side="right", padx=(0, 6))
+        lb.bind("<Double-1>", enter)
+        lb.bind("<Return>", enter)
+        dlg.protocol("WM_DELETE_WINDOW", close)
+        start_path = "/" + any_dir_var.get().strip().strip("/")
+        for p_ in (start_path, start_path.rsplit("/", 1)[0] or "/", "/opt/IC7", "/"):
+            if dev._remote_exists(p_) and load(p_):
+                break
+        dlg.grab_set()
+
+    def any_upload():
+        path = any_file_var.get().strip().strip('"')
+        folder = any_dir_var.get().strip()
+        if not path or not os.path.isfile(path):
+            messagebox.showerror(APP_NAME, "Pick a file to upload first.", parent=root)
+            return
+        if not folder.startswith("/"):
+            messagebox.showerror(APP_NAME, "The device folder must be a full path starting with /, e.g. "
+                                           f"{LIBRARY_DIR}/MyDash/images.", parent=root)
+            return
+        folder = "/" + folder.strip("/")
+        if not (folder == "/opt" or folder.startswith("/opt/") or folder.startswith("/mnt/") or folder.startswith("/media/")) \
+                and not messagebox.askyesno(
+                    "Upload outside /opt?", f"{folder} is outside the GARW's app folders. Files there can affect the "
+                    "device's own system.\n\nUpload anyway?", icon="warning", parent=root):
+            return
+
+        def worker():
+            if not gui_preflight():
+                raise RuntimeError(f"GARW device not reachable at {HOST}.")
+            log("=" * 60)
+            log(f"UPLOAD FILE: {os.path.basename(path)} → {folder}")
+            with IC7Device(log, confirm, set_progress) as dev:
+                remote = dev.upload_file_to(path, folder)
+            cfg["any_upload_dir"] = folder
+            save_config(cfg)
+
+            def finished():
+                any_file_var.set("")
+                any_info.configure(text=f"✓ Uploaded to {remote}", style="Ok.TLabel")
+                root.after(10000, any_dir_note)
+            ui(finished)
+            log("Done.")
+        start(worker)
+
+    any_browse_btn.configure(command=any_browse)
+    any_choose_btn.configure(command=any_choose_dir)
+    any_up_btn.configure(command=any_upload)
+
     tab_assets.columnconfigure(0, weight=1)
     tab_assets = tab_assets_outer   # DEVICE_TABS / nb.tab() refer to the notebook page itself
 
@@ -7345,8 +7656,12 @@ def run_gui(initial_zip: Optional[str] = None):
     sys_sb = ttk.Scrollbar(tab_fw, command=sys_tree.yview)
     sys_sb.grid(row=1, column=0, sticky="nse", pady=(6, 0))
     sys_tree.configure(yscrollcommand=sys_sb.set)
-    sys_btn = ttk.Button(tab_fw, text="Read system info")
-    sys_btn.grid(row=2, column=0, sticky="w", pady=(10, 0))
+    sys_btns = ttk.Frame(tab_fw)
+    sys_btns.grid(row=2, column=0, sticky="w", pady=(10, 0))
+    sys_btn = ttk.Button(sys_btns, text="Read system info")
+    sys_btn.pack(side="left")
+    ssh_btn = ttk.Button(sys_btns, text="Open SSH")
+    ssh_btn.pack(side="left", padx=(8, 0))
 
     fw_box = ttk.Frame(tab_fw, padding=(16, 0, 0, 0))
     fw_box.grid(row=0, column=1, rowspan=3, sticky="nsew")
@@ -7504,7 +7819,22 @@ def run_gui(initial_zip: Optional[str] = None):
 
     fw_browse_btn.configure(command=fw_browse)
     fw_install_btn.configure(command=do_install_firmware)
+    def do_open_ssh():
+        creds_changed()                      # take a login still being typed in the header
+        try:
+            what, paste = open_ssh_terminal(HOST, PORT, USERNAME, PASSWORD)
+        except Exception as e:               # noqa: BLE001
+            log(f"Open SSH: {e}")
+            messagebox.showerror(APP_NAME, str(e), parent=root)
+            return
+        if paste:
+            root.clipboard_clear()
+            root.clipboard_append(PASSWORD)
+            what += " — if it asks for the password, paste it (right-click in a command window, ⌘V in Terminal)"
+        log(what)
+
     sys_btn.configure(command=do_sysinfo)
+    ssh_btn.configure(command=do_open_ssh)
     fw_entry.bind("<Return>", lambda e: inspect_firmware(fw_var.get().strip().strip('"')))
     fw_entry.bind("<FocusOut>", lambda e: inspect_firmware(fw_var.get().strip().strip('"')))
 
