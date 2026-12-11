@@ -45,6 +45,19 @@ CHANNEL_LABELS = {
     "vspeed": ("vertical speed", "km/h"),
     "sats": ("satellites", ""),
     "curv": ("curvature", "1/m"),
+    # engine / car channels: unit None = the file's own unit (converted for display where it is known)
+    "map": ("manifold pressure", None),
+    "oil_press": ("oil pressure", None),
+    "oil_temp": ("oil temperature", None),
+    "coolant_temp": ("coolant temperature", None),
+    "air_temp": ("air temperature", None),
+    "battery": ("battery", None),
+    "fuel": ("fuel", None),
+    "az_g": ("vertical g", "g"),
+    "gps_hacc": ("GPS accuracy", None),
+    "dash_delta": ("dash delta", "s"),
+    **{f"tire_press_{w}": (f"{w.upper()} tire pressure", None) for w in ("fl", "fr", "rl", "rr")},
+    **{f"tire_temp_{w}": (f"{w.upper()} tire temperature", None) for w in ("fl", "fr", "rl", "rr")},
 }
 
 
@@ -52,6 +65,8 @@ def channel_label(name: str, units: Optional[Dict[str, str]] = None) -> str:
     """Human label for a channel, falling back to the file's own unit string."""
     if name in CHANNEL_LABELS:
         label, unit = CHANNEL_LABELS[name]
+        if unit is None:
+            unit = (units or {}).get(name, "")
         return f"{label} ({unit})" if unit else label
     pretty = name.replace("_", " ")
     unit = (units or {}).get(name, "")

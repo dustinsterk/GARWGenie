@@ -58,6 +58,48 @@ class UnitSystem:
         return f"{m:.0f} m"
 
 
+    # ---- engine / car channels: pressure and temperature -------------------
+    # Logged values stay in the file's own unit; only display converts. Metric shows a metric
+    # pressure as logged (kPa or bar — whichever the logger chose) and psi as kPa; imperial shows psi.
+    def channel_unit(self, file_unit: str) -> str:
+        kind, unit = channel_kind(file_unit)
+        if kind == "pressure":
+            if self.name == "imperial":
+                return "psi"
+            return "kPa" if unit == "psi" else file_unit
+        if kind == "temp":
+            return "°F" if self.name == "imperial" else "°C"
+        return file_unit
+
+    def channel(self, values, file_unit: str):
+        """values in file_unit -> values in channel_unit(file_unit)."""
+        kind, unit = channel_kind(file_unit)
+        if kind == "pressure":
+            kpa = values * PRESSURE_TO_KPA[unit]
+            if self.name == "imperial":
+                return kpa / PRESSURE_TO_KPA["psi"]
+            return kpa if unit == "psi" else values
+        if kind == "temp":
+            c = values if unit == "c" else (values - 32.0) / 1.8
+            return c * 1.8 + 32.0 if self.name == "imperial" else c
+        return values
+
+
+PRESSURE_TO_KPA = {"kpa": 1.0, "bar": 100.0, "mbar": 0.1, "hpa": 0.1, "psi": 6.894757}
+
+
+def channel_kind(file_unit) -> tuple:
+    """('pressure', 'kpa'|'bar'|…) / ('temp', 'c'|'f') / (None, None) from a column's unit string."""
+    u = str(file_unit or "").strip().lower().replace("°", "").replace("deg", "").strip()
+    if u in PRESSURE_TO_KPA:
+        return "pressure", u
+    if u in ("c", "celsius"):
+        return "temp", "c"
+    if u in ("f", "fahrenheit"):
+        return "temp", "f"
+    return None, None
+
+
 METRIC = UnitSystem("metric", "km/h", "m", 1.0, 1.0)
 IMPERIAL = UnitSystem("imperial", "mph", "ft", MPH_PER_KMH, FT_PER_M)
 

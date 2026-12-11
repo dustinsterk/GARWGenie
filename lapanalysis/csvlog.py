@@ -68,6 +68,31 @@ CSV_ALIASES = {
     "laptag": "laptag",
 }
 
+#: engine / car channels a logger writes beside the GPS (the GARW LapTimer's names first):
+#: cleaned column name -> (channel, kind). kind drives display units: "pressure" (kPa / bar / psi),
+#: "temp" (C / F), "raw" (shown as logged). Columns not listed here are carried through too,
+#: under their own name, so a new column never disappears.
+EXTRA_CHANNELS = {
+    "map": ("map", "raw"), "manifoldpressure": ("map", "raw"), "boost": ("map", "raw"),
+    "oilpressure": ("oil_press", "pressure"), "oilpress": ("oil_press", "pressure"),
+    "oiltemp": ("oil_temp", "temp"), "oiltemperature": ("oil_temp", "temp"),
+    "coolanttemp": ("coolant_temp", "temp"), "watertemp": ("coolant_temp", "temp"),
+    "enginecoolanttemp": ("coolant_temp", "temp"),
+    "airtemp": ("air_temp", "temp"), "intakeairtemp": ("air_temp", "temp"), "iat": ("air_temp", "temp"),
+    "battery": ("battery", "raw"), "batteryvoltage": ("battery", "raw"), "voltage": ("battery", "raw"),
+    "fuel": ("fuel", "raw"), "fuellevel": ("fuel", "raw"),
+    "gforcez": ("az_g", "raw"), "accelerationz": ("az_g", "raw"), "accelz": ("az_g", "raw"),
+    "haccuracy": ("gps_hacc", "raw"), "horizontalaccuracy": ("gps_hacc", "raw"),
+    "fix": ("gps_fix", "raw"), "fixtype": ("gps_fix", "raw"),
+    "delta": ("dash_delta", "raw"),
+}
+for _w in ("fl", "fr", "rl", "rr"):
+    for _t in ("tire", "tyre"):
+        for _suffix, (_ch, _kind) in (("", ("tire_press", "pressure")), ("pressure", ("tire_press", "pressure")),
+                                      ("press", ("tire_press", "pressure")), ("temp", ("tire_temp", "temp")),
+                                      ("temperature", ("tire_temp", "temp"))):
+            EXTRA_CHANNELS[f"{_w}{_t}{_suffix}"] = (f"{_ch}_{_w}", _kind)
+
 _UNIT_IN_NAME = re.compile(r"[\(\[\{]\s*([^)\]\}]+?)\s*[\)\]\}]\s*$")
 _TRAILING_UNIT = re.compile(r"[_\s]+(mph|kph|kmh|km/h|m/s|ms|g|deg|ft|m|s)$",
                             re.I)
@@ -265,6 +290,26 @@ def _fill(a: np.ndarray) -> np.ndarray:
     return np.interp(idx, idx[good], a[good])
 
 
+def _fill_short(a: np.ndarray, t: Optional[np.ndarray], max_gap_s: float = 1.0) -> np.ndarray:
+    """Interpolate over short holes only. A longer stretch with no value (a tire receiver that dropped out,
+    a sensor that hadn't reported yet) stays NaN, so the trace shows a gap rather than a made-up line."""
+    a = np.asarray(a, dtype=float)
+    good = np.isfinite(a)
+    if good.all() or not good.any():
+        return a
+    idx = np.arange(a.size)
+    tt = np.asarray(t, dtype=float) if t is not None and len(t) == a.size else idx * 0.04
+    out = np.interp(idx, idx[good], a[good])
+    gi = idx[good]
+    # time to the nearest real value on each side; beyond the first / last value counts as a long gap
+    nxt = np.searchsorted(gi, idx)
+    prev_t = np.where(nxt > 0, tt[gi[np.maximum(nxt - 1, 0)]], -np.inf)
+    next_t = np.where(nxt < gi.size, tt[gi[np.minimum(nxt, gi.size - 1)]], np.inf)
+    long_gap = ~good & ((next_t - prev_t) > max_gap_s)
+    out[long_gap] = np.nan
+    return out
+
+
 def speed_to_ms(values: np.ndarray, unit: Optional[str]
                 ) -> Tuple[np.ndarray, str]:
     """Convert a speed column to m/s, stating how the unit was decided."""
@@ -403,18 +448,32 @@ def parse_csv(path: str, delimiter: Optional[str] = None) -> VboFile:
 
     columns: Dict[str, List[str]] = {}
     units: Dict[str, Optional[str]] = {}
-    for i, name in enumerate(header):
-        canon = _map_name(name)
-        if canon is None or canon in columns:
-            continue
-        _base, inline_unit = split_unit(name)
-        unit = inline_unit
+    extra_cols: List[Tuple[str, str, int, Optional[str]]] = []    # (channel, kind, column, unit as written)
+
+    def unit_of(i: int, name: str, lower: bool = True) -> Optional[str]:
+        m = _UNIT_IN_NAME.search(name.strip().strip('"').strip("'"))
+        unit = (m.group(1).strip() if m and not lower else split_unit(name)[1])
         if unit is None and unit_row is not None and i < len(unit_row):
             candidate = unit_row[i].strip().strip('"')
             if candidate and not candidate.replace(".", "").isdigit():
-                unit = candidate.lower()
+                unit = candidate.lower() if lower else candidate
+        return unit
+
+    for i, name in enumerate(header):
+        canon = _map_name(name)
+        if canon is None:
+            base = _clean(split_unit(name)[0]).replace("/", "")
+            if not base:
+                continue                       # the empty column after a trailing comma
+            ch, kind = EXTRA_CHANNELS.get(base, (re.sub(r"[^a-z0-9]+", "_", split_unit(name)[0].strip().lower())
+                                                 .strip("_"), "raw"))
+            if ch and all(ch != c for c, *_ in extra_cols):
+                extra_cols.append((ch, kind, i, unit_of(i, name, lower=False)))
+            continue
+        if canon in columns:
+            continue
         columns[canon] = [r[i] if i < len(r) else "" for r in rows[data_start:]]
-        units[canon] = unit
+        units[canon] = unit_of(i, name)
 
     if "lat_deg" not in columns or "lon_deg" not in columns:
         raise CsvFormatError(
@@ -472,12 +531,27 @@ def parse_csv(path: str, delimiter: Optional[str] = None) -> VboFile:
                   "sector"):
         if canon not in columns:
             continue
-        values = _fill(np.array([_to_float(v) for v in columns[canon]]))[keep]
+        values = np.array([_to_float(v) for v in columns[canon]])[keep]
+        if canon not in ("lap", "laptime", "sector") and not np.isfinite(values).any():
+            continue          # an empty column (no sensor): a flat 0 would read as "never touched the throttle"
+        values = _fill(values)
         if canon == "height" and units.get(canon):
             factor = DISTANCE_FACTORS.get(_clean(units[canon] or ""))
             if factor:
                 values = values * factor
         vbo.channels[canon] = values
+
+    # engine / car channels (oil, coolant, tire pressures and temperatures …): carried through for plotting
+    data_rows = rows[data_start:]
+    for ch, kind, i, unit in extra_cols:
+        if ch in vbo.channels or ch in ("t", "speed", "speed_kmh"):
+            continue
+        values = np.array([_to_float(r[i]) if i < len(r) else np.nan for r in data_rows])[keep]
+        if not np.isfinite(values).any():
+            continue                           # the logger wrote the column but never a value
+        vbo.channels[ch] = _fill_short(values, vbo.channels.get("t"))
+        if unit:
+            vbo.units[ch] = unit
 
     if "laptag" in columns:
         # 1 where the dash had not started timing yet (PRE): those rows are the drive to the line
@@ -856,6 +930,7 @@ def summary_track_name(path: str) -> Optional[str]:
 # --------------------------------------------------------------------------
 
 _HEALTH_PATTERNS = [
+    ("tires", re.compile(r"^tires?:\s*(.+?)\s*$", re.I)),
     ("stall", re.compile(r"^stall (\d+) ms(?: \(last: (.*)\))?", re.I)),
     ("slow_write", re.compile(r"^slow log write (\d+) ms(?: \((\d+) rows?\))?", re.I)),
     ("slow", re.compile(r"^slow (.+?) (\d+) ms", re.I)),
@@ -913,6 +988,16 @@ def dash_health(comments: List[str]) -> List[Tuple[str, str]]:
     if "gps_low" in found:
         hz = min(float(g[0]) for g in found["gps_low"])
         out.append(("note", f"GPS rate dropped to {hz:g} Hz at times."))
+    if "tires" in found:
+        msgs = [g[0] for g in found["tires"]]
+        alerts = [m for m in msgs if re.search(r"dropping|low|high|hot|leak|alarm|warn", m, re.I)]
+        if alerts:                                 # each distinct alert once, in order, on one line
+            distinct = list(dict.fromkeys(alerts))
+            out.append(("warn", f"Tire alert{'s' if len(distinct) > 1 else ''} on the dash: "
+                                + "; ".join(distinct) + "."))
+        lost = sum(1 for m in msgs if re.search(r"disconnected|lost", m, re.I))
+        if lost:
+            out.append(("note", f"Tire receiver dropped out {lost}× — the tire traces have gaps there."))
     if "keyoff_ok" in found:
         out.append(("note", f"Last key-off finished: {found['keyoff_ok'][-1][0]}."))
     if "library" in found:

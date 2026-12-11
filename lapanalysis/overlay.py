@@ -341,7 +341,8 @@ class OverlayData:
         if series is None:
             return None
         import numpy as _np
-        return float(self.lap.at(s, _np.asarray(series, dtype=float)))
+        v = float(self.lap.at(s, _np.asarray(series, dtype=float)))
+        return v if _np.isfinite(v) else None       # a gap in the log (sensor not reporting)
 
     # -- per-frame samples -------------------------------------------------
 
@@ -377,7 +378,9 @@ def _finite(arr) -> bool:
     if arr is None:
         return False
     a = np.asarray(arr, dtype=float)
-    return bool(a.size) and bool(np.any(np.isfinite(a))) and float(np.ptp(a)) > 1e-6
+    if not a.size or not np.any(np.isfinite(a)):
+        return False
+    return float(np.nanmax(a) - np.nanmin(a)) > 1e-6
 
 
 # --------------------------------------------------------------------------
@@ -471,6 +474,15 @@ _CHANNEL_LABELS = {
     "steer": "steer",
     "oilpressure": "oil psi",
     "oiltemp": "oil temp",
+    "oil_press": "oil press",
+    "oil_temp": "oil temp",
+    "coolant_temp": "coolant",
+    "air_temp": "air temp",
+    "map": "MAP",
+    "battery": "battery",
+    "az_g": "vert g",
+    **{f"tire_press_{w}": f"{w.upper()} tire" for w in ("fl", "fr", "rl", "rr")},
+    **{f"tire_temp_{w}": f"{w.upper()} tire °" for w in ("fl", "fr", "rl", "rr")},
 }
 
 

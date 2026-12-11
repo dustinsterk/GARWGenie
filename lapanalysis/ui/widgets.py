@@ -18,6 +18,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from .. import basemap as bm
 from ..corners import Corner
 from ..laps import LapTrack, channel_label
+from ..units import channel_kind
 from ..units import METRIC, UnitSystem
 
 # Palette: dark, low-saturation background so the two lap traces and the
@@ -988,10 +989,14 @@ class ChannelPlot(BasePlot):
         return lap.extras.get(name)
 
     @classmethod
-    def label_for(cls, name: str, file_units=None) -> str:
+    def label_for(cls, name: str, file_units=None, units=None) -> str:
         if name in cls.DERIVED:
             label, unit, _ = cls.DERIVED[name]
             return f"{label} ({unit})" if unit else label
+        fu = (file_units or {}).get(name)
+        if units is not None and fu and channel_kind(fu)[0]:
+            # pressure / temperature: name the unit it is shown in, not the one it was logged in
+            return channel_label(name, {name: units.channel_unit(fu)})
         return channel_label(name, file_units)
 
     def _convert(self, name: str, y: np.ndarray) -> np.ndarray:
@@ -1005,18 +1010,22 @@ class ChannelPlot(BasePlot):
             return u.spd(y)
         if kind == "dist":
             return u.d(y)
+        fu = (getattr(self, "_file_units", None) or {}).get(name)
+        if fu and channel_kind(fu)[0]:
+            return u.channel(y, fu)
         return y
 
     def set_channel(self, name: Optional[str], ref: Optional[LapTrack],
                     cmp_: Optional[LapTrack],
                     file_units: Optional[dict] = None) -> None:
         self._channel, self._ref_lap, self._cmp_lap = name, ref, cmp_
+        self._file_units = file_units or {}
         if name is None:
             self._ref.setData([], [])
             self._cmp.setData([], [])
             self.setLabel("left", "")
             return
-        label = self.label_for(name, file_units)
+        label = self.label_for(name, file_units, self.units)
         kind = self.DERIVED.get(name, (None, None, None))[2]
         if kind == "speed":
             label = f"speed ({self.units.speed_label})"
@@ -1047,8 +1056,11 @@ class ChannelPlot(BasePlot):
         if y is None or lap is None:
             self._dot.setData([], [])
             return
-        self._dot.setData([self.units.d(s)],
-                          [float(np.interp(s, lap.s, self._convert(self._channel, y)))])
+        v = float(np.interp(s, lap.s, self._convert(self._channel, y)))
+        if not np.isfinite(v):                      # a gap in the log
+            self._dot.setData([], [])
+            return
+        self._dot.setData([self.units.d(s)], [v])
 
     def value_at(self, s: float) -> Optional[float]:
         lap = self._cmp_lap if self._cmp_lap is not None else self._ref_lap

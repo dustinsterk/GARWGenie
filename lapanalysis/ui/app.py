@@ -1092,7 +1092,7 @@ class MainWindow(QtWidgets.QMainWindow):
         # already have dedicated plots, or are logger housekeeping rather than
         # anything you would plot against a lap
         hide = {"ax_g_gps", "ay_g_gps", "avifileindex", "avitime", "avisynctime",
-                "tsample", "sampleperiod"}
+                "tsample", "sampleperiod", "itow", "pre", "gps_fix", "lap", "laptime", "sector"}
         logged = [n for n in logged if n not in hide]
         # Derived channels come first and are always present: a GPS-only file
         # has no accelerometer column, but lateral and longitudinal g are
@@ -1126,7 +1126,7 @@ class MainWindow(QtWidgets.QMainWindow):
         box.clear()
         box.addItem("none", None)
         for name in self._channel_names:
-            box.addItem(ChannelPlot.label_for(name, self.session.vbo.units),
+            box.addItem(ChannelPlot.label_for(name, self.session.vbo.units, self.units),
                         name)
         if wanted in self._channel_names:
             box.setCurrentIndex(self._channel_names.index(wanted) + 1)
