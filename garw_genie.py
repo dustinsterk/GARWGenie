@@ -110,7 +110,7 @@ except Exception as _e:  # pragma: no cover — not just ImportError: a broken d
     PARAMIKO_ERROR = f"{type(_e).__name__}: {_e}"
 
 APP_NAME = "GARW Genie"
-APP_VERSION = "6.2.5"
+APP_VERSION = "6.2.6"
 
 TARGET_SSID = "GARW"
 WIFI_PASSWORD = "garwicxX"      # the unit's own hotspot; editable in the header
@@ -191,6 +191,32 @@ DEVICE_ASSETS = (
      "shown when the ignition is switched off", "Startup → Ignition off screen"),
 )
 VIDEO_SIZE = (800, 480)   # the welcome video is scaled to the panel, H.264 only
+# Firmware 6.13+ lists the setting that picks each start-up file in GET /settings. Found by its label and
+# choice text (the ids aren't fixed here): asset key -> (setting pattern, choice pattern).
+ASSET_SETTINGS = {
+    "bootlogo": (r"ignition.?on.*welcome|^welcome", r"boot\s*logo|^logo$"),
+    "welcome": (r"ignition.?on.*welcome|^welcome", r"video"),
+    "logo": (r"ignition.?off", r"logo"),
+}
+
+
+def find_asset_setting(settings: list, key: str) -> Optional[Tuple[dict, dict]]:
+    """(setting, choice) in a GET /settings list that switches the start-up file `key` on, or None."""
+    pattern = ASSET_SETTINGS.get(key)
+    if not pattern:
+        return None
+    for setting in settings or []:
+        if not isinstance(setting, dict) or setting.get("kind") != "choice":
+            continue
+        name = f"{setting.get('label', '')} {str(setting.get('id', '')).replace('_', ' ')}"
+        if not re.search(pattern[0], name.strip(), re.I):
+            continue
+        for choice in setting.get("choices") or []:
+            if re.search(pattern[1], str(choice.get("label", "")).strip(), re.I):
+                return setting, choice
+    return None
+
+
 ASSET_ENABLE_HINT = ("Uploading a file doesn't switch it on. On the device, open Main OS settings (hold L or R about "
                      "2 s — the Controller tab's L/R buttons do this) → Startup, then pick it under 'Ignition on welcome' "
                      "(boot logo OR welcome video — the device shows one or the other) or 'Ignition off screen'.")
@@ -278,6 +304,36 @@ def find_ffmpeg() -> Optional[str]:
         return imageio_ffmpeg.get_ffmpeg_exe()
     except Exception:
         return None
+
+
+def video_still_png(video: "str | bytes") -> Optional[bytes]:
+    """One frame of a video (a path, or the file's bytes) as PNG bytes, for a preview. None without ffmpeg
+    or when the video can't be read. Takes the frame at 1 s, or the first one for a very short video."""
+    ffmpeg = find_ffmpeg()
+    if not ffmpeg:
+        return None
+    tmp = None
+    try:
+        if isinstance(video, (bytes, bytearray)):
+            fd, tmp = tempfile.mkstemp(suffix=".mp4")
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(video)
+            video = tmp
+        for seconds in ("1", "0"):
+            result = subprocess.run([ffmpeg, "-loglevel", "error", "-ss", seconds, "-i", video, "-frames:v", "1",
+                                     "-f", "image2pipe", "-c:v", "png", "-"], capture_output=True, timeout=20,
+                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            if result.stdout:
+                return result.stdout
+    except (OSError, subprocess.SubprocessError):
+        pass
+    finally:
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+    return None
 
 
 def prepare_video(path: str, target: Tuple[int, int], max_bytes: int, out_path: str, fit: str = "letterbox",
@@ -4373,6 +4429,120 @@ def register_font(path: Path) -> bool:
 
 
 # Dark "cockpit" palette. Everything visual hangs off these so a re-skin is one edit.
+# ---------- vehicle setup file (IC7 firmware with /vehicle, 6.14+) ----------
+# The IC7 keeps a whole vehicle setup (CAN speeds, 24 channels, 33 inputs) in one text file,
+# /opt/IC7/channels/vehicle.txt. Its web server serves and takes it:
+#   GET /vehicle (text) · POST /vehicle (checked; refused with a list of problems) ·
+#   POST /vehicle/apply + GET /vehicle/apply (state) · GET /vehicle/info · POST /vehicle/restore
+# Genie edits the rows in a table and writes the file back in the same layout.
+VEHICLE_CHANNEL_SOURCES = (["0"] + [f"ana{n}" for n in range(1, 9)] + ["freq1", "freq2"]
+                           + [f"can1_{n}" for n in range(8)] + [f"can2_{n}" for n in range(8)]
+                           + [f"ntc{n}" for n in range(4, 9)] + [f"sensor{n}" for n in range(1, 7)])
+VEHICLE_INPUT_SOURCES = (["0"] + [f"in_{n}" for n in range(1, 21)]
+                         + [f"can1_{n}" for n in range(8)] + [f"can2_{n}" for n in range(8)]
+                         + [f"p1_{n}" for n in (3, 4, 5, 8, 9, 10, 11, 12, 13, 15, 16, 18, 21, 22, 23, 24)]
+                         + [f"p2_{n}" for n in (1, 9, 10, 17, 19, 20)])
+VEHICLE_INPUT_BITS = [str(n) for n in range(9)]        # 0-7 = bit of the CAN byte, 8 = wired input
+VEHICLE_CAN_SPEEDS = ("250", "500", "1000")
+VEHICLE_CHANNEL_COLUMNS = ("line", "name", "source", "low_byte", "can_id", "scale", "offset")
+VEHICLE_INPUT_COLUMNS = ("line", "name", "source", "bit", "can_id")
+# [sensors] (IC7 sends it from 6.14 on): the 6 resistance-sender curves, 3 points each
+VEHICLE_SENSOR_COLUMNS = ("curve", "name", "type", "r_low", "r_mid", "r_high", "value_low", "value_mid", "value_high")
+
+
+class VehicleFile:
+    """A vehicle.txt kept as its lines, so notes and layout survive an edit. Settings and table rows are
+    read from the lines and written back into them (a missing setting is added to its section)."""
+
+    def __init__(self, text: str):
+        self.lines = text.replace("\r\n", "\n").split("\n")
+
+    @classmethod
+    def read_ok(cls, text: str) -> "VehicleFile":
+        if not re.search(r"^\s*format\s*=\s*1\s*(#.*)?$", text, re.M):
+            raise ValueError("This is not an IC7 vehicle file (no 'format = 1' line).")
+        return cls(text)
+
+    def text(self) -> str:
+        return "\n".join(self.lines)
+
+    def _sections(self):
+        section = ""
+        for index, raw in enumerate(self.lines):
+            stripped = raw.split("#", 1)[0].strip()
+            if stripped.startswith("[") and stripped.endswith("]"):
+                section = stripped[1:-1].strip().lower()
+                continue
+            yield index, section, stripped
+
+    def setting(self, key: str, default: str = "") -> str:
+        for _index, section, stripped in self._sections():
+            if section in ("", "can") and "=" in stripped:
+                name, value = (part.strip() for part in stripped.split("=", 1))
+                if name.lower() == key:
+                    return value
+        return default
+
+    def set_setting(self, key: str, value: str, note: str = "") -> None:
+        for index, section, stripped in self._sections():
+            if section in ("", "can") and "=" in stripped and stripped.split("=", 1)[0].strip().lower() == key:
+                old = self.lines[index]
+                comment = old[old.index("#"):] if "#" in old else ""
+                self.lines[index] = f"{key} = {value}" + (f"    {comment}" if comment else "")
+                return
+        line = f"{key} = {value}" + (f"    # {note}" if note else "")
+        for index, raw in enumerate(self.lines):                 # add it at the end of [can]
+            if raw.strip().lower() == "[can]":
+                end = index + 1
+                while end < len(self.lines) and self.lines[end].strip() and not self.lines[end].strip().startswith("["):
+                    end += 1
+                self.lines.insert(end, line)
+                return
+        self.lines.append(line)
+
+    def rows(self, section_name: str) -> list:
+        result = []
+        for _index, section, stripped in self._sections():
+            if section == section_name and stripped and stripped.split()[0].isdigit():
+                result.append(stripped.split())
+        return result
+
+    def set_row(self, section_name: str, columns: list) -> None:
+        widths = {"channels": (5, 16, 9, 10, 12, 9), "inputs": (5, 16, 9, 5)}.get(section_name, (6, 18, 8, 10, 10, 10, 10, 10))
+        text = "  " + "".join(f"{value:<{width}}" for value, width in zip(columns, widths)) + columns[-1]
+        for index, section, stripped in self._sections():
+            if section == section_name and stripped and stripped.split()[0] == columns[0]:
+                self.lines[index] = text
+                return
+        raise ValueError(f"line {columns[0]} not found in [{section_name}]")
+
+
+def vehicle_request(host: str, method: str, path: str, body: bytes = b"", timeout: float = 15):
+    """HTTP to the IC7's web server. Returns (status, bytes); status 0 = no answer."""
+    try:
+        conn = http.client.HTTPConnection(host, WEB_UPDATE_PORT, timeout=timeout)
+        try:
+            headers = {"Content-Type": "text/plain; charset=utf-8"} if method == "POST" else {}
+            conn.request(method, path, body=body if method == "POST" else None, headers=headers)
+            resp = conn.getresponse()
+            return resp.status, resp.read()
+        finally:
+            conn.close()
+    except (OSError, http.client.HTTPException):
+        return 0, b""
+
+
+def vehicle_json(host: str, method: str, path: str, body: bytes = b"", timeout: float = 15) -> dict:
+    status, data = vehicle_request(host, method, path, body, timeout)
+    if status == 0:
+        return {"ok": False, "error": f"The IC7 at {host} did not answer."}
+    try:
+        reply = json.loads(data.decode("utf-8", errors="replace"))
+    except ValueError:
+        return {"ok": False, "error": f"Unexpected answer from the IC7 (HTTP {status})."}
+    return reply if isinstance(reply, dict) else {"ok": False, "error": "Unexpected answer from the IC7."}
+
+
 PALETTE = {
     "bg":       "#0f1216",   # window
     "panel":    "#171b21",   # cards / tabs
@@ -4887,6 +5057,8 @@ def run_gui(initial_zip: Optional[str] = None):
     tab_fw = ttk.Frame(nb, padding=14)
     tab_assets = ttk.Frame(nb, padding=(14, 8, 14, 8))
     tab_ctl = ttk.Frame(nb, padding=14)
+    tab_set = ttk.Frame(nb, padding=14)   # IC7 Settings (the IC7's system settings over Wi-Fi)
+    tab_veh = ttk.Frame(nb, padding=14)   # Vehicle Setup (IC7 vehicle.txt over Wi-Fi)
     tab_lap = ttk.Frame(nb, padding=14)
     tab_la = ttk.Frame(nb, padding=14)
     nb.add(tab_repo, text="GitHub repos")
@@ -4895,6 +5067,10 @@ def run_gui(initial_zip: Optional[str] = None):
     nb.add(tab_assets, text="Boot & Logo Screens")
     nb.add(tab_fw, text="Firmware / System Info")
     nb.add(tab_ctl, text="Controller")
+    nb.add(tab_set, text="IC7 Settings")
+    nb.hide(tab_set)   # shown only when the connected IC7 has GET /settings (see settings_tab_state)
+    nb.add(tab_veh, text="Vehicle Setup")
+    nb.hide(tab_veh)   # shown only when the connected IC7 has the vehicle file (see vehicle_tab_state)
     # tab_lap (Lap Timer) is hidden until Shift + double-click on the logo (see reveal_lap_tab)
 
     def fit_tabs(_e=None):
@@ -5082,6 +5258,8 @@ def run_gui(initial_zip: Optional[str] = None):
         was = nb.select()               # read before disabling: Tk moves the selection off a tab it disables
         for t in DEVICE_TABS:
             nb.tab(t, state="normal" if enabled else "disabled")
+        settings_tab_state(enabled)
+        vehicle_tab_state(enabled)
         # Once the unit answers, the SSH login / GARW Wi-Fi / Join controls are greyed out —
         # changing them mid-session would only break a working connection.
         for w in (user_ent, pass_ent, show_pw, ssid_ent, wpass_ent, show_wpw, join_btn):
@@ -5409,6 +5587,8 @@ def run_gui(initial_zip: Optional[str] = None):
         if unit_up or (first and unit):
             log(f"GARW device detected at {HOST}" + (f" (Wi-Fi '{ssid}')" if ssid else "") + " — refreshing all tabs …")
             mon["pending_unit"] = True
+            settings_tab_probe()
+            vehicle_tab_probe()
         if (net_up or (first and net)) and repos:
             # Automatic GitHub check only on the very first launch (no repo has ever been checked).
             # After that, the 'Refresh repos' button is the only thing that talks to GitHub.
@@ -7435,7 +7615,12 @@ def run_gui(initial_zip: Optional[str] = None):
                 set_asset_preview(fh.read(), f"{r['title']} — {os.path.basename(path)}"
                                   + (" (converted, as it will appear)" if upload_path != path else " (local file)"))
         elif ok:
-            set_asset_preview(None, "", f"{os.path.basename(path)}\nMP4 selected — no preview for video.")
+            still = video_still_png(upload_path)
+            if still:
+                set_asset_preview(still, f"{r['title']} — {os.path.basename(path)} (a frame at 1 s"
+                                  + (", converted, as it will appear)" if upload_path != path else ")"))
+            else:
+                set_asset_preview(None, "", f"{os.path.basename(path)}\nMP4 selected — no preview without ffmpeg.")
 
     def asset_browse(key: str):
         r = asset_rows[key]
@@ -7453,7 +7638,7 @@ def run_gui(initial_zip: Optional[str] = None):
             asset_state.update(st)
             for r in asset_rows.values():
                 r["ondev"].configure(text=asset_device_text(r["fname"]))
-                r["show"].configure(state="normal" if st.get(r["fname"]) and r["kind"] == "png" else "disabled")
+                r["show"].configure(state="normal" if st.get(r["fname"]) else "disabled")
                 r["save"].configure(state="normal" if st.get(r["fname"]) else "disabled")
         if dev is not None:
             ui(apply, dev.asset_status())
@@ -7467,7 +7652,14 @@ def run_gui(initial_zip: Optional[str] = None):
         def worker():
             with IC7Device(log, confirm) as dev:
                 data = dev.read_asset(r["fname"])
-            if data:
+            if data and r["kind"] == "mp4":
+                still = video_still_png(data)
+                if still:
+                    ui(set_asset_preview, still, f"{r['title']} — {r['fname']} on the device (a frame at 1 s)")
+                else:
+                    ui(set_asset_preview, None, "", f"{r['fname']} is on the device ({len(data) / 1024:.0f} KB) — "
+                                                    "no preview without ffmpeg.")
+            elif data:
                 ui(set_asset_preview, data, f"{r['title']} — {r['fname']} (currently on the device)")
             else:
                 ui(set_asset_preview, None, "", f"{r['fname']} is not on the device.")
@@ -7520,7 +7712,6 @@ def run_gui(initial_zip: Optional[str] = None):
                     log(f"WARNING: could not restart the GARW binary ({e}). Use 'Reboot device' if the file isn't picked up.")
                     restarted = "(the GARW binary could not be restarted — reboot the device if the file isn't picked up)"
             log(f"Done. {r['title']} is now on the device at {remote}.")
-            log("REMINDER: " + ASSET_ENABLE_HINT)
 
             def finished(name=os.path.basename(chosen)):
                 # clear the field so the same file can't be sent twice by accident, and show it's done
@@ -7536,17 +7727,57 @@ def run_gui(initial_zip: Optional[str] = None):
                     r["upload"].configure(text=f"Upload {r['fname']}")
                 root.after(8000, reset_button)
             ui(finished)
-            either = ("\nThe device shows either the boot logo or the welcome video, not both — this setting picks which."
-                      if r["key"] != "logo" else "")
-            ui(lambda: messagebox.showinfo(
+            # Firmware 6.13+: the setting that switches the file on can be changed from here
+            found = None
+            if settings_support["ok"]:
+                data = vehicle_json(HOST, "GET", "/settings", timeout=6)
+                if isinstance(data.get("settings"), list):
+                    found = find_asset_setting(data["settings"], r["key"])
+            ui(asset_switch_on, r, remote, restarted, found)
+        start(worker)
+
+    def asset_switch_on(r, remote, restarted, found):
+        """After an upload: offer to switch the IC7 setting that shows the file (6.13+), else say where it is."""
+        either = ("\nThe device shows either the boot logo or the welcome video, not both — this setting picks which."
+                  if r["key"] != "logo" else "")
+        if found is None:
+            log("REMINDER: " + ASSET_ENABLE_HINT)
+            messagebox.showinfo(
                 APP_NAME,
                 f"{r['title']} uploaded to {remote} {restarted}.\n\n"
                 "Now switch it on, on the device:\n"
                 "  1. Open Main OS settings — hold L or R for about 2 s (the Controller tab's L/R buttons do this).\n"
                 f"  2. Go to {r['menu']}.\n"
                 f"  3. Select the {r['title'].lower()}.{either}",
-                parent=root))
-        start(worker)
+                parent=root)
+            return
+        setting, choice = found
+        label = setting.get("label") or setting.get("id")
+        now = next((str(c.get("label")) for c in setting.get("choices") or [] if c.get("value") == setting.get("value")),
+                   str(setting.get("value")))
+        if setting.get("value") == choice.get("value"):
+            messagebox.showinfo(APP_NAME, f"{r['title']} uploaded to {remote} {restarted}.\n\n"
+                                          f"'{label}' is already set to {choice.get('label')}, so it shows from now on.",
+                                parent=root)
+            return
+        if not messagebox.askyesno(APP_NAME, f"{r['title']} uploaded to {remote} {restarted}.\n\n"
+                                             f"'{label}' on the IC7 is set to {now}. Switch it to {choice.get('label')} "
+                                             f"so the {r['title'].lower()} is shown?{either}", parent=root):
+            log(f"Left '{label}' at {now} — change it in IC7 Settings or the device menu ({r['menu']}).")
+            return
+
+        def worker():
+            reply = vehicle_json(HOST, "POST", "/settings", json.dumps({setting["id"]: choice["value"]}).encode("utf-8"))
+            if not reply.get("ok"):
+                msg = reply.get("error") or "refused"
+                log(f"ERROR: the IC7 did not change '{label}': {msg}")
+                ui(lambda: messagebox.showerror(APP_NAME, f"The IC7 did not change '{label}':\n\n{msg}\n\n"
+                                                          f"Set it in IC7 Settings or the device menu ({r['menu']}).",
+                                                parent=root))
+                return
+            log(f"Done — '{label}' set to {choice.get('label')} on the IC7.")
+            ui(ic7_load_quietly)              # the IC7 Settings tab shows the new value (unless it has edits)
+        threading.Thread(target=worker, daemon=True).start()
 
     for key, r in asset_rows.items():
         r["browse"].configure(command=lambda k=key: asset_browse(k))
@@ -9779,11 +10010,1486 @@ def run_gui(initial_zip: Optional[str] = None):
 
     finish_page(page_la, tab_la)
     tab_la = page_la
+    page_veh, tab_veh = tab_veh, scroll_page(tab_veh)   # page_veh = the notebook page
+    # ---------- Vehicle Setup tab (IC7 vehicle.txt over Wi-Fi) ----------
+    # Laid out like the SETTINGS panel of the IC7's own web page, in Genie's own colours and type (the
+    # IC7 page's were bg #101214, panel #1b1f23, edge #343b42, button #2a3036, accent #e8a33d).
+    WEB = {"bg": P["panel"], "panel": P["field"], "edge": P["line"], "button": P["hover"], "hover": P["sel"],
+           "accent": P["accent"], "on_accent": "#111318", "text": P["text"], "muted": P["muted"],
+           "ok": P["ok"], "bad": P["err"]}
+    WEB_RADIUS = {"button": 5, "card": 6, "row": 5}   # Genie's flat look: only slightly rounded
+    import tkinter.font as vehicle_tkfont
+    vehicle_base_font = vehicle_tkfont.Font(font=ttk.Style().lookup("TLabel", "font") or "TkDefaultFont")
+
+    def web_font(scale, weight="normal"):
+        size = vehicle_base_font.cget("size") or 10
+        return vehicle_tkfont.Font(family=vehicle_base_font.cget("family"), size=round(size * scale), weight=weight)
+
+    WEB_FONT, WEB_SMALL, WEB_BOLD, WEB_TITLE = web_font(1.0), web_font(0.92), web_font(1.0, "bold"), web_font(1.25, "bold")
+
+    def genie_case(text):
+        """'SEND AND APPLY' -> 'Send and apply': Genie's buttons are in sentence case."""
+        if not text.isupper():
+            return text
+        words = text.lower().split(" ")
+        words = [{"ic7": "IC7", "can": "CAN"}.get(word, word) for word in words]
+        joined = " ".join(words)
+        return joined[:1].upper() + joined[1:]
+    web_style = ttk.Style()
+    for web_name in ("Web.TEntry", "Web.TCombobox"):
+        web_style.configure(web_name, fieldbackground=WEB["button"], background=WEB["button"], foreground=WEB["text"],
+                            insertcolor=WEB["text"], arrowcolor=WEB["muted"], bordercolor=WEB["edge"],
+                            lightcolor=WEB["edge"], darkcolor=WEB["edge"], padding=6)
+        web_style.map(web_name, fieldbackground=[("disabled", WEB["panel"]), ("readonly", WEB["button"])],
+                      background=[("disabled", WEB["panel"])],
+                      foreground=[("disabled", WEB["muted"]), ("readonly", WEB["text"])],
+                      selectbackground=[("readonly", WEB["button"])], selectforeground=[("readonly", WEB["text"])],
+                      **{edge: [("focus", WEB["accent"])] for edge in ("bordercolor", "lightcolor", "darkcolor")})
+
+    def web_rounded(canvas, left, top, right, bottom, radius, fill, outline=""):
+        points = [left + radius, top, right - radius, top, right, top, right, top + radius, right, bottom - radius,
+                  right, bottom, right - radius, bottom, left + radius, bottom, left, bottom, left, bottom - radius,
+                  left, top + radius, left, top]
+        canvas.create_polygon(points, smooth=True, fill=fill, outline=outline, width=2 if outline else 0)
+
+    def web_label(parent, text="", font=WEB_FONT, colour="text", background="panel"):
+        return tk.Label(parent, text=text, font=font, fg=WEB[colour], bg=WEB[background], anchor="w", justify="left")
+
+    class WebButton(tk.Canvas):
+        """A rounded button. configure() takes text, command, state and lit (amber outline), as a ttk.Button would."""
+
+        def __init__(self, parent, text, command=None, primary=False, font=WEB_BOLD, tall=1.0, background="bg"):
+            self.look = {"text": text, "command": command, "state": "normal", "lit": False}
+            self.primary, self.font, self.over = primary, font, False
+            super().__init__(parent, width=font.measure(genie_case(text)) + 34, height=round((font.metrics("linespace") + 22) * tall),
+                             bg=WEB[background], highlightthickness=0, takefocus=1, cursor="hand2")
+            for event in ("<Configure>", "<FocusIn>", "<FocusOut>"):
+                self.bind(event, lambda _e: self.draw())
+            self.bind("<Enter>", lambda _e: self.hover(True))
+            self.bind("<Leave>", lambda _e: self.hover(False))
+            self.bind("<ButtonRelease-1>", self.released)
+            self.bind("<Return>", lambda _e: self.press())
+            self.bind("<space>", lambda _e: self.press())
+
+        def configure(self, **options):
+            mine = {name: options.pop(name) for name in list(options) if name in self.look}
+            self.look.update(mine)
+            if options:
+                super().configure(**options)
+            if mine:
+                self.draw()
+
+        def cget(self, name):
+            return self.look[name] if name in self.look else super().cget(name)
+
+        def hover(self, over):
+            self.over = over
+            self.draw()
+
+        def released(self, event):
+            if 0 <= event.x <= self.winfo_width() and 0 <= event.y <= self.winfo_height():
+                self.press()
+
+        def press(self):
+            if str(self.look["state"]) != "disabled" and self.look["command"]:
+                self.look["command"]()
+
+        def draw(self):
+            width, height = self.winfo_width(), self.winfo_height()
+            off = str(self.look["state"]) == "disabled"
+            fill = WEB["accent"] if self.primary and not off else WEB["hover"] if self.over and not off else WEB["button"]
+            colour = WEB["muted"] if off else WEB["on_accent"] if self.primary else WEB["accent"] if self.look["lit"] else WEB["text"]
+            focused = self.focus_get() is self if self.winfo_viewable() else False
+            self.delete("all")
+            web_rounded(self, 2, 2, width - 2, height - 2, WEB_RADIUS["button"], fill,
+                        WEB["accent"] if self.look["lit"] else WEB["muted"] if focused else "")
+            self.create_text(width / 2, height / 2, text=genie_case(self.look["text"]), font=self.font, fill=colour)
+
+    class WebCard(tk.Frame):
+        """A rounded panel to put widgets on; mark(True) gives it the amber "changed" outline."""
+
+        def __init__(self, parent):
+            super().__init__(parent, bg=WEB["bg"])
+            self.marked = False
+            self.back = tk.Canvas(self, width=1, height=1, bg=WEB["bg"], highlightthickness=0)
+            self.back.place(x=0, y=0, relwidth=1, relheight=1)
+            self.back.bind("<Configure>", lambda _e: self.draw())
+
+        def mark(self, marked):
+            if marked != self.marked:
+                self.marked = marked
+                self.draw()
+
+        def draw(self):
+            self.back.delete("all")
+            web_rounded(self.back, 2, 2, self.back.winfo_width() - 2, self.back.winfo_height() - 2, WEB_RADIUS["card"], WEB["panel"],
+                        WEB["accent"] if self.marked else "")
+
+    class WebRow(WebCard):
+        """One setting: its name and a small line of help on the left, the field(s) on the right."""
+
+        def __init__(self, parent, title, hint):
+            super().__init__(parent)
+            self.hint, self.meaning, self.entries = hint, "", []
+            self.columnconfigure(0, weight=1, minsize=190)
+            self.title_label = web_label(self, title)
+            self.title_label.grid(row=0, column=0, sticky="w", padx=(16, 10), pady=(8, 0))
+            self.help_label = web_label(self, hint, WEB_SMALL, "muted")
+            self.help_label.configure(width=1)   # takes the room there is and wraps, never asks for more
+            self.help_label.grid(row=1, column=0, sticky="ew", padx=(16, 10), pady=(0, 8))
+            self.holder = tk.Frame(self, bg=WEB["panel"])
+            self.holder.grid(row=0, column=2, rowspan=2, sticky="e", padx=(0, 12), pady=8)
+            self.help_label.bind("<Configure>", lambda event: self.help_label.configure(wraplength=max(120, event.width - 4)))
+
+        def choice(self, variable, values, width, chosen):
+            field = ttk.Combobox(self.holder, textvariable=variable, values=values, state="readonly", width=width,
+                                 font=WEB_FONT, height=12, style="Web.TCombobox")
+            popdown = field.tk.call("ttk::combobox::PopdownWindow", field)
+            field.tk.call(f"{popdown}.f.l", "configure", "-font", WEB_FONT, "-selectborderwidth", 7)
+            field.bind("<<ComboboxSelected>>", lambda _e: chosen())
+            for wheel in ("<MouseWheel>", "<Button-4>", "<Button-5>"):   # Tk would change the value as the wheel passes over
+                field.bind(wheel, lambda _e: "break")
+            return self.add(field, "readonly")
+
+        def entry(self, variable, width):
+            return self.add(ttk.Entry(self.holder, textvariable=variable, width=width, font=WEB_FONT, style="Web.TEntry"), "normal")
+
+        def add(self, field, normal_state):
+            field.pack(side="left")
+            self.entries.append((field, normal_state))
+            return field
+
+        def say(self, title=None, hint=None, meaning=None):
+            """The help line shows what the value means when there is something to say, else the hint."""
+            if title is not None:
+                self.title_label.configure(text=title)
+            self.hint = self.hint if hint is None else hint
+            self.meaning = self.meaning if meaning is None else meaning
+            self.help_label.configure(text=self.meaning or self.hint)
+
+        def enable(self, enabled):
+            for field, normal_state in self.entries:
+                field.configure(state=normal_state if enabled else "disabled")
+            self.title_label.configure(fg=WEB["text" if enabled else "muted"])
+
+    class WebList(tk.Canvas):
+        """The lines as cards: number, name, where the value comes from; an amber dot marks a changed line."""
+
+        def __init__(self, parent, picked):
+            self.row_height = WEB_FONT.metrics("linespace") + 18
+            super().__init__(parent, width=1, height=self.row_height * 9, bg=WEB["bg"], highlightthickness=0,
+                             takefocus=1, yscrollincrement=self.row_height // 2)
+            self.items, self.chosen, self.picked = [], None, picked
+            self.bind("<Configure>", lambda _e: self.draw())
+            self.bind("<Button-1>", self.clicked)
+            self.bind("<Up>", lambda _e: self.step(-1))
+            self.bind("<Down>", lambda _e: self.step(1))
+            self.bind("<MouseWheel>", lambda event: self.wheel(-1 if event.delta > 0 else 1))
+            self.bind("<Button-4>", lambda _e: self.wheel(-1))
+            self.bind("<Button-5>", lambda _e: self.wheel(1))
+
+        def show(self, items, chosen):
+            self.items, self.chosen = items, chosen
+            self.draw()
+
+        def wheel(self, direction):
+            if len(self.items) * self.row_height > self.winfo_height():
+                self.yview_scroll(direction * 2, "units")
+            return "break"
+
+        def clicked(self, event):
+            self.focus_set()
+            index = int(self.canvasy(event.y) // self.row_height)
+            if 0 <= index < len(self.items):
+                self.picked(self.items[index]["line"])
+
+        def step(self, direction):
+            lines = [item["line"] for item in self.items]
+            if self.chosen in lines:
+                index = min(max(lines.index(self.chosen) + direction, 0), len(lines) - 1)
+                self.picked(lines[index])
+                self.see(index)
+            return "break"
+
+        def see(self, index):
+            total = max(len(self.items) * self.row_height, 1)
+            top, bottom = self.canvasy(0), self.canvasy(self.winfo_height())
+            if index * self.row_height < top:
+                self.yview_moveto(index * self.row_height / total)
+            elif (index + 1) * self.row_height > bottom:
+                self.yview_moveto(((index + 1) * self.row_height - self.winfo_height()) / total)
+
+        def draw(self):
+            self.delete("all")
+            width = self.winfo_width()
+            self.configure(scrollregion=(0, 0, width, max(len(self.items) * self.row_height, self.winfo_height())))
+            number_width = WEB_SMALL.measure("00")
+            for index, item in enumerate(self.items):
+                top, middle = index * self.row_height, (index + 0.5) * self.row_height
+                picked = item["line"] == self.chosen
+                web_rounded(self, 2, top + 2, width - 2, top + self.row_height - 2, WEB_RADIUS["row"],
+                            WEB["button"] if picked else WEB["panel"], WEB["accent"] if picked else "")
+                if item["changed"]:
+                    self.create_oval(9, middle - 4, 17, middle + 4, fill=WEB["accent"], outline="")
+                self.create_text(24 + number_width, middle, text=item["line"], anchor="e", font=WEB_SMALL, fill=WEB["muted"])
+                label = self.create_text(34 + number_width, middle, text=item["name"], anchor="w", font=WEB_FONT, fill=WEB["text"])
+                room = width - 14 - self.bbox(label)[2] - 10
+                note = item["note"]
+                while note and WEB_SMALL.measure(note) > room:   # a long name leaves less room for the source
+                    note = note[:-2].rstrip() + "…" if len(note) > 3 else ""
+                self.create_text(width - 14, middle, text=note, anchor="e", font=WEB_SMALL, fill=WEB["muted"])
+
+    # the VehicleFile being edited and where it came from. Each line's values are text, keyed by (section, line
+    # number) in "rows"; "loaded" is the same as read, for the change marks; "form" is what the right side shows
+    veh = {"file": None, "source": "", "on_ic7": False, "rows": {}, "loaded": {}, "head_loaded": None,
+           "section": "channels", "line": None, "form": None, "fields": {}, "filling": False, "last_line": {}, "safe": None, "keep_name": False, "folder": "",
+           "status_tone": "muted", "edit_curve_button": None}
+    VEHICLE_FIELDS = {
+        "channels": (("source", "Source", "What the value comes from"),
+                     ("low_byte", "Low byte", "Second byte for a 16-bit value (0 = 8-bit value)"),
+                     ("can_id", "CAN ID (hex)", "The CAN message it is in (0 = none). Lines 1-22 also set the CAN filter"),
+                     ("scale", "Scale", "Value shown = raw / scale + offset"),
+                     ("offset", "Offset", "Added after the scale, e.g. -40 for temperatures")),
+        "inputs": (("source", "Source", "What the lamp or switch comes from"),
+                   ("bit", "Bit", "0-7 = bit of the CAN byte, 8 = wired input"),
+                   ("can_id", "CAN ID (hex)", "The CAN message it is in (0 = none)")),
+    }
+    VEHICLE_COLUMN_INDEX = {"channels": {name: index for index, name in enumerate(VEHICLE_CHANNEL_COLUMNS)},
+                            "inputs": {name: index for index, name in enumerate(VEHICLE_INPUT_COLUMNS)},
+                            "sensors": {name: index for index, name in enumerate(VEHICLE_SENSOR_COLUMNS)}}
+
+    # lines shown but not editable: they depend on the IC7 hardware, so they stay as the file has them
+    VEHICLE_LOCKED = {("inputs", "1"): "Locked: ignition is set by the IC7 hardware, not by the car."}
+
+    # names of the standard setups in the dash's menu; a changed one is better off with its own name
+    VEHICLE_STANDARD_NAMES = ("Lotus Elise S1", "Lotus Elise S2 '01", "Lotus Elise S2 '05", "Lotus Elise S2 '08", "Lotus Elise S3",
+                              "VX220", "Motec", "Emerald", "Hondata", "Doctronic")
+    # every setup read from an IC7 is also kept here: the IC7 itself only keeps one earlier setup
+    VEHICLE_COPIES = CONFIG_DIR / "vehicle_setups"
+
+    # NTC sources (resistance senders): the IC7 reads them only on water temp, oil temp, oil pressure and fuel
+    # (lines 3-6), and turns the resistance into a value with one of 6 sensor curves (low_byte = sensor1-6).
+    # Scale and offset are not used for them. ntc5 is not read.
+    VEHICLE_NTC_SOURCES = ("ntc4", "ntc6", "ntc7", "ntc8")
+    VEHICLE_NTC_LINES = ("3", "4", "5", "6")
+    VEHICLE_SENSOR_CURVES = tuple(f"sensor{number}" for number in range(1, 7))
+    VEHICLE_PLAIN_CHANNEL_SOURCES = [source for source in VEHICLE_CHANNEL_SOURCES if not source.startswith(("ntc", "sensor"))]
+    VEHICLE_HINTS = {name: help_text for name, _label, help_text in VEHICLE_FIELDS["channels"]}
+
+    def describe_source(source):
+        """Plain words for a source code: can1_5 = CAN1 byte 5."""
+        if source in ("", "0"):
+            return "off"
+        if re.fullmatch(r"can\d_\d", source):
+            return f"CAN{source[3]} byte {source[5]}"
+        words = {"ana": "analogue input", "freq": "frequency input", "ntc": "sender on NTC",
+                 "sensor": "sensor curve", "in_": "wired input", "p1_": "plug P1 pin", "p2_": "plug P2 pin"}
+        for prefix, word in words.items():
+            if source.startswith(prefix):
+                return f"{word} {source[len(prefix):]}"
+        return source
+
+    # ---------- the page: car card, buttons, then the lines on the left and the chosen line on the right ----------
+    tab_veh.rowconfigure(0, weight=1)
+    tab_veh.columnconfigure(0, weight=1)
+    veh_page = tk.Frame(tab_veh, bg=WEB["bg"], padx=16, pady=12)
+    veh_page.grid(row=0, column=0, sticky="nsew")
+    veh_car = WebCard(veh_page)
+    veh_car.pack(fill="x")
+    veh_car.columnconfigure(0, weight=1)
+    veh_car_name = web_label(veh_car, "No setup loaded", WEB_TITLE)
+    veh_car_name.grid(row=0, column=0, sticky="w", padx=16, pady=(8, 0))
+    veh_car_detail = web_label(veh_car, "Read it from the IC7 or open a saved file. Park the car with the ignition on.", WEB_SMALL, "muted")
+    veh_car_detail.grid(row=1, column=0, sticky="w", padx=16, pady=(0, 8))
+    veh_status = web_label(veh_car, "", WEB_FONT, "muted")
+    veh_status.grid(row=0, column=1, rowspan=2, sticky="e", padx=16)
+
+    veh_bar = tk.Frame(veh_page, bg=WEB["bg"])
+    veh_bar.pack(fill="x", pady=(8, 10))
+    veh_read_btn = WebButton(veh_bar, "READ FROM IC7")
+    veh_open_btn = WebButton(veh_bar, "OPEN FILE")
+    veh_save_btn = WebButton(veh_bar, "SAVE FILE")
+    for veh_place, veh_button in enumerate((veh_read_btn, veh_open_btn, veh_save_btn)):
+        veh_bar.columnconfigure(veh_place, weight=1, uniform="buttons")
+        veh_button.grid(row=0, column=veh_place, sticky="ew", padx=(0 if veh_place == 0 else 4, 0 if veh_place == 2 else 4))
+
+    veh_body = tk.Frame(veh_page, bg=WEB["bg"])
+    veh_body.pack(fill="both", expand=True)
+    veh_body.columnconfigure(1, weight=1)
+    veh_body.rowconfigure(0, weight=1)
+    veh_left = tk.Frame(veh_body, bg=WEB["bg"])
+    veh_left.grid(row=0, column=0, sticky="ns", padx=(0, 18))
+    veh_section = tk.StringVar(value="channels")
+    veh_switch = tk.Frame(veh_left, bg=WEB["bg"])
+    veh_switch.pack(fill="x", pady=(0, 6))
+    veh_tabs = {}
+    for veh_tab_name in ("channels", "inputs", "sensors", "car"):
+        veh_tabs[veh_tab_name] = WebButton(veh_switch, veh_tab_name.upper(), lambda n=veh_tab_name: veh_section.set(n), tall=0.85)
+        veh_tabs[veh_tab_name].pack(side="left", fill="x", expand=True, padx=(0, 0 if veh_tab_name == "car" else 6))
+        veh_tabs[veh_tab_name].configure(state="disabled")   # until a setup is loaded (sensors: only if the file has curves)
+    tk.Frame(veh_left, bg=WEB["bg"], width=WEB_FONT.measure("0") * 35, height=1).pack()   # the list's width
+    veh_list_frame = tk.Frame(veh_left, bg=WEB["bg"])
+    veh_list_frame.pack(fill="both", expand=True)
+    veh_list = WebList(veh_list_frame, lambda line: veh_show_line(line))
+    veh_list_bar = ttk.Scrollbar(veh_list_frame, orient="vertical", command=veh_list.yview)
+    veh_list.configure(yscrollcommand=veh_list_bar.set)
+    veh_list_bar.pack(side="right", fill="y", padx=(4, 0))
+    veh_list.pack(side="left", fill="both", expand=True)
+
+    veh_right = tk.Frame(veh_body, bg=WEB["bg"])
+    veh_right.grid(row=0, column=1, sticky="nsew")
+    veh_actions = tk.Frame(veh_right, bg=WEB["bg"])
+    veh_actions.pack(side="bottom", fill="x", pady=(6, 0))
+    veh_restore_btn = WebButton(veh_actions, "RESTORE PREVIOUS", tall=1.15)
+    veh_send_btn = WebButton(veh_actions, "SEND AND APPLY", primary=True, tall=1.15)
+    for veh_place, veh_button in enumerate((veh_restore_btn, veh_send_btn)):
+        veh_actions.columnconfigure(veh_place, weight=1, uniform="actions")
+        veh_button.grid(row=0, column=veh_place, sticky="ew", padx=(0, 5) if veh_place == 0 else (5, 0))
+    vehicle_buttons = [veh_read_btn, veh_open_btn, veh_save_btn, veh_send_btn, veh_restore_btn]
+    veh_title_bar = tk.Frame(veh_right, bg=WEB["bg"])
+    veh_title_bar.pack(fill="x", pady=(8, 4))
+    veh_form_title = web_label(veh_title_bar, "", WEB_BOLD, "muted", "bg")
+    veh_form_title.pack(side="left", padx=2)
+    veh_back_btn = WebButton(veh_title_bar, "BACK", lambda: veh_back_to_channel(), font=WEB_SMALL, tall=0.8)
+    veh_form = tk.Frame(veh_right, bg=WEB["bg"])
+    veh_form.pack(fill="x")
+    veh_form_note = web_label(veh_right, "", WEB_FONT, "accent", "bg")
+    veh_form_note.pack(fill="x", padx=2, pady=(4, 0))
+
+    # ---------- the car card and the change count ----------
+    veh_name, veh_can1, veh_can2, veh_s1 = tk.StringVar(), tk.StringVar(), tk.StringVar(), tk.StringVar(value="off")
+
+    def veh_head_values():
+        return {"name": veh_name.get().strip() or "Current", "can1": veh_can1.get(), "can2": veh_can2.get(), "s1": veh_s1.get()}
+
+    def veh_changes():
+        changed = sum(columns != veh["loaded"].get(key) for key, columns in veh["rows"].items())
+        head, loaded = veh_head_values(), veh["head_loaded"] or veh_head_values()
+        return changed + sum(head[key] != loaded[key] for key in head)
+
+    def veh_snapshot():
+        """Every value as it is now, to compare with what is safe on the IC7 or in a file."""
+        return {**{("head", key): value for key, value in veh_head_values().items()},
+                **{key: list(columns) for key, columns in veh["rows"].items()}}
+
+    def veh_unsaved():
+        """'You have 3 changes that are not …' when something would be lost, else ''."""
+        if veh["safe"] is None:
+            return ""
+        now = veh_snapshot()
+        count = sum(now.get(key) != value for key, value in veh["safe"].items())
+        return (f"You have {count} change{'' if count == 1 else 's'} that {'is' if count == 1 else 'are'} "
+                "not on the IC7 or saved to a file.") if count else ""
+
+    def veh_may_replace(action):
+        """Ask before unsaved changes are replaced (No is the default); no question when nothing would be lost."""
+        unsaved = veh_unsaved()
+        return not unsaved or messagebox.askyesno(APP_NAME, f"{unsaved}\n\n{action} will replace them. Carry on?",
+                                                  default="no", icon="warning", parent=root)
+
+    def veh_suggest_name():
+        """A standard setup that has been changed: offer it its own name (once; No keeps the standard name)."""
+        head = veh_head_values()
+        if veh["keep_name"] or head["name"] not in VEHICLE_STANDARD_NAMES or not veh["head_loaded"]:
+            return
+        if veh["rows"] == veh["loaded"] and all(head[key] == veh["head_loaded"][key] for key in ("can1", "can2", "s1")):
+            return
+        own_name = f"{head['name']} custom"
+        if messagebox.askyesno(APP_NAME, f"This is no longer the standard {head['name']} setup.\n\nName it '{own_name}'? "
+                                         "The dash then shows it under that name. You can type another name in CAR.", parent=root):
+            veh_name.set(own_name)
+        else:
+            veh["keep_name"] = True
+
+    def veh_keep_copy(text, name):
+        """A dated copy of what was read, unless the newest copy is the same. Never stops the reading."""
+        try:
+            VEHICLE_COPIES.mkdir(parents=True, exist_ok=True)
+            copies = sorted(VEHICLE_COPIES.glob("*.txt"))
+            if copies and copies[-1].read_text(encoding="utf-8") == text:
+                return
+            words = re.sub(r"[^A-Za-z0-9]+", "_", name).strip("_")[:40] or "setup"
+            path = VEHICLE_COPIES / f"{datetime.now():%Y-%m-%d_%H%M%S}_{words}.txt"
+            path.write_text(text, encoding="utf-8")
+            log(f"A copy of this setup is kept in {path}")
+        except OSError as error:
+            log(f"Could not keep a copy of this setup: {error}")
+
+    def veh_say(text, tone="muted"):
+        veh["status_tone"] = tone
+        veh_status.configure(text=text, fg=WEB[tone])
+
+    def veh_refresh():
+        """The car card, the change count, the list and the amber outlines, from the values as they are now."""
+        if veh["file"] is None:
+            return
+        head = veh_head_values()
+        veh_car_name.configure(text=head["name"])
+        veh_car_detail.configure(text=f"CAN1 {head['can1']} kbit/s  ·  CAN2 {head['can2']} kbit/s  ·  S1 speed relay {head['s1']}")
+        changes = veh_changes()
+        words = f"{changes} change{'' if changes == 1 else 's'}"
+        if not veh["on_ic7"]:
+            veh_say(f"{veh['source']}" + (f" + {words}" if changes else "") + ", not on the IC7 yet", "accent")
+        elif changes:
+            veh_say(f"{words}, not on the IC7 yet", "accent")
+        else:
+            veh_say("Same as on the IC7", "ok")
+        section = veh["section"]
+        veh_list.show(car_items(head) if section == "car" else
+                      [list_item(section, columns) for (row_section, _line), columns in veh["rows"].items() if row_section == section],
+                      veh["line"])
+        if veh["form"] == "car":
+            for name, (_variable, row) in veh["fields"].items():
+                row.mark(head[name] != veh["head_loaded"][name])
+        elif veh["line"] is not None:
+            key, index = (section, veh["line"]), VEHICLE_COLUMN_INDEX[section]
+            rows = {}
+            for name, (_variable, row) in veh["fields"].items():   # a curve point has 2 fields on one row
+                rows[row] = rows.get(row, False) or veh["rows"][key][index[name]] != veh["loaded"][key][index[name]]
+            for row, changed in rows.items():
+                row.mark(changed)
+
+    def car_items(head):
+        """The car page's own 4 lines for the list: a click puts the cursor in that setting."""
+        return [{"line": str(number), "name": title, "note": head[name], "changed": head[name] != veh["head_loaded"][name]}
+                for number, (name, title) in enumerate((("name", "name"), ("can1", "CAN1 speed"), ("can2", "CAN2 speed"), ("s1", "S1 speed relay")), start=1)]
+
+    def list_item(section, columns):
+        if (section, columns[0]) in VEHICLE_LOCKED:
+            note = "locked"
+        elif section == "sensors":
+            used = curve_users(columns[0])
+            note = "not set" if not curve_usable(columns) else ", ".join(used).replace("_", " ") if used else columns[2]
+        else:
+            note = describe_source(columns[2])
+        return {"line": columns[0], "name": columns[1].replace("_", " "), "note": note,
+                "changed": columns != veh["loaded"].get((section, columns[0]))}
+
+    # ---------- sensor curves ----------
+    def curve_usable(columns):
+        """3 different resistances above 0 make a curve; the dash's unused curves are all 10 ohms."""
+        try:
+            resistances = [float(value) for value in columns[3:6]]
+        except ValueError:
+            return False
+        return min(resistances) > 0 and len(set(resistances)) == 3
+
+    def curve_users(curve):
+        """Channels that read a resistance sender with this curve, e.g. ['oil_temp']."""
+        index = VEHICLE_COLUMN_INDEX["channels"]
+        return [columns[1] for (section, _line), columns in veh["rows"].items()
+                if section == "channels" and columns[index["source"]] in VEHICLE_NTC_SOURCES
+                and columns[index["low_byte"]] == f"sensor{curve}"]
+
+    def describe_curve(curve):
+        """'linear:  10 Ω = 0,  95 Ω = 5,  180 Ω = 10' for sensor2 (from the file's [sensors] section)."""
+        columns = veh["rows"].get(("sensors", curve.replace("sensor", "")))
+        if not columns:
+            return describe_source(curve)
+        if not curve_usable(columns):
+            return "This curve is not set yet"
+        return f"{columns[2]}:  " + ",  ".join(f"{columns[point]} Ω = {columns[point + 3]}" for point in (3, 4, 5))
+
+    def curve_choice(curve):
+        """'sensor2  VDO_oil_pressure' in the box; only the first word goes in the file."""
+        columns = veh["rows"].get(("sensors", curve.replace("sensor", "")))
+        return f"{curve}  {columns[1]}" if columns else curve
+
+    # ---------- the form on the right ----------
+    def veh_new_form(form):
+        for widget in veh_form.winfo_children():
+            widget.destroy()
+        veh["form"], veh["fields"], veh["edit_curve_button"] = form, {}, None
+        veh_form_note.configure(text="")
+        veh_back_btn.pack_forget()
+        for name, button in veh_tabs.items():
+            button.configure(lit=form == name)
+
+    def veh_row(title, hint):
+        row = WebRow(veh_form, title, hint)
+        row.pack(fill="x", pady=2)
+        return row
+
+    def veh_build_form(section):
+        veh_new_form(section)
+        if section == "sensors":
+            veh_build_curve_form()
+            return
+        for name, label, help_text in VEHICLE_FIELDS[section]:
+            variable = tk.StringVar()
+            row = veh_row(label, help_text)
+            if name == "low_byte":   # shown only for an NTC source (veh_channel_rules)
+                jump = WebButton(row, "EDIT CURVE", veh_edit_curve, font=WEB_SMALL, tall=0.9, background="panel")
+                jump.grid(row=0, column=1, rowspan=2, padx=(0, 10))
+                veh["edit_curve_button"] = jump
+            if name in ("source", "low_byte", "bit"):
+                choices = (VEHICLE_INPUT_BITS if name == "bit" else
+                           VEHICLE_CHANNEL_SOURCES if section == "channels" else VEHICLE_INPUT_SOURCES)
+                row.choice(variable, choices, 18, lambda n=name: veh_store(n))
+            else:
+                row.entry(variable, 20)
+                variable.trace_add("write", lambda *_a, n=name: veh_store(n))
+            veh["fields"][name] = (variable, row)
+
+    def veh_build_curve_form():
+        """A curve: its name, its type and 3 points (at this resistance the dash shows this value)."""
+        name_variable, type_variable = tk.StringVar(), tk.StringVar()
+        row = veh_row("Name", "One word, shown in the lists (use _ for a space)")
+        row.entry(name_variable, 20)
+        name_variable.trace_add("write", lambda *_a: veh_store("name"))
+        veh["fields"]["name"] = (name_variable, row)
+        row = veh_row("Type", "ntc = temperature sender (curved), linear = straight lines between the points")
+        row.choice(type_variable, ("ntc", "linear"), 18, lambda: veh_store("type"))
+        veh["fields"]["type"] = (type_variable, row)
+        for point, names in enumerate((("r_low", "value_low"), ("r_mid", "value_mid"), ("r_high", "value_high")), start=1):
+            row = veh_row(f"Point {point}", "Sender resistance in ohms, then what the dash shows")
+            for name in names:
+                if name.startswith("value"):
+                    web_label(row.holder, "Ω  =").pack(side="left", padx=8)
+                variable = tk.StringVar()
+                row.entry(variable, 9)
+                variable.trace_add("write", lambda *_a, n=name: veh_store(n))
+                veh["fields"][name] = (variable, row)
+        if veh.get("came_from"):   # after Edit curve: one press back to that channel
+            veh_back_btn.configure(text="BACK TO " + veh["came_from"][1].replace("_", " ").upper(),
+                                   width=WEB_SMALL.measure("BACK TO " + veh["came_from"][1].upper()) + 34)
+            veh_back_btn.pack(side="right")
+
+    def veh_show_car():
+        """Name, CAN speeds and the S1 relay: the settings for the whole car."""
+        veh_new_form("car")
+        veh["line"] = None
+        veh_form_title.configure(text="CAR AND CAN SPEEDS")
+        row = veh_row("Name", "Shown on the dash's Config page (Settings > Config)")
+        row.entry(veh_name, 20)
+        veh["fields"]["name"] = (veh_name, row)
+        for name, title, hint, variable, choices in (
+                ("can1", "CAN1 speed", "kbit/s, the car's own CAN bus", veh_can1, VEHICLE_CAN_SPEEDS),
+                ("can2", "CAN2 speed", "kbit/s, the second CAN bus", veh_can2, VEHICLE_CAN_SPEEDS),
+                ("s1", "Lotus S1 VR speed relay", "On only for a Lotus S1 with the VR speed sensor (output 1)", veh_s1, ("off", "on"))):
+            row = veh_row(title, hint)
+            row.choice(variable, choices, 18, veh_refresh)
+            veh["fields"][name] = (variable, row)
+        veh_refresh()
+
+    veh_name.trace_add("write", lambda *_a: None if veh["filling"] else veh_refresh())
+
+    def veh_show_list(keep_line=None):
+        keep_line = veh.pop("jump_line", None) or keep_line   # Edit curve / Back: the line to open
+        section = veh["section"] = veh_section.get()
+        if section == "car":
+            veh_show_car()
+            return
+        keep_line = keep_line or veh["last_line"].get(section)   # each page comes back to the line it was on
+        lines = [key[1] for key in veh["rows"] if key[0] == section]
+        if lines:
+            line = keep_line if keep_line in lines else lines[0]
+            veh["form"] = None
+            veh_show_line(line)
+            veh_list.see(lines.index(line))
+
+    def veh_show_line(line):
+        section = veh["section"]
+        if section == "car":
+            veh["fields"][("name", "can1", "can2", "s1")[int(line) - 1]][1].entries[0][0].focus_set()
+            return
+        veh["line"] = veh["last_line"][section] = line
+        if veh["form"] != section:
+            veh_build_form(section)
+        columns = veh["rows"][(section, line)]
+        index = VEHICLE_COLUMN_INDEX[section]
+        kind = {"channels": "CHANNEL", "inputs": "INPUT", "sensors": "SENSOR CURVE"}[section]
+        used = curve_users(line) if section == "sensors" else []
+        veh_form_title.configure(text=f"{columns[1].replace('_', ' ').upper()}  ·  {kind} {line}"
+                                      + (f"  ·  USED BY {', '.join(used).replace('_', ' ').upper()}" if used else ""))
+        locked = VEHICLE_LOCKED.get((section, line))
+        veh["filling"] = True
+        for name, (variable, row) in veh["fields"].items():
+            value = columns[index[name]]
+            if name == "can_id":   # edited as hex digits: 0x400 shows as 400
+                value = value[2:] if value.lower().startswith("0x") else value
+            elif name == "low_byte" and value in VEHICLE_SENSOR_CURVES:
+                value = curve_choice(value)
+            variable.set(value)
+            if name == "source":
+                words = describe_source(value)
+                row.say(meaning=words[:1].upper() + words[1:])
+            row.enable(not locked)
+        veh["filling"] = False
+        veh_form_note.configure(text=locked or "")
+        if section == "channels":
+            veh_channel_rules(line, columns)
+        elif section == "inputs" and not locked:
+            veh_input_rules(columns)
+        elif section == "sensors" and not curve_usable(columns):
+            veh_form_note.configure(text="Not a usable curve yet: give 3 different resistances above 0.")
+        veh_refresh()
+
+    def veh_channel_rules(line, columns):
+        """An NTC source turns Low byte into Sensor curve and switches scale/offset off; NTC is only offered on 3-6."""
+        index = VEHICLE_COLUMN_INDEX["channels"]
+        source, low_byte = columns[index["source"]], columns[index["low_byte"]]
+        ntc, can = source in VEHICLE_NTC_SOURCES, source.startswith("can")
+        source_row, low_row, can_row = (veh["fields"][name][1] for name in ("source", "low_byte", "can_id"))
+        source_row.entries[0][0].configure(values=VEHICLE_PLAIN_CHANNEL_SOURCES + (list(VEHICLE_NTC_SOURCES) if line in VEHICLE_NTC_LINES else []))
+        low_row.entries[0][0].configure(values=[curve_choice(curve) for curve in VEHICLE_SENSOR_CURVES] if ntc else VEHICLE_PLAIN_CHANNEL_SOURCES)
+        low_row.enable(ntc or can)
+        low_row.say(title="Sensor curve" if ntc else "Low byte", hint=VEHICLE_HINTS["low_byte"] if can else "Only for a CAN source",
+                    meaning=describe_curve(low_byte) if ntc else describe_source(low_byte) if can and low_byte != "0" else "")
+        can_row.enable(can)   # a CAN ID only means something for a CAN source
+        can_row.say(hint=VEHICLE_HINTS["can_id"] if can else "Only for a CAN source")
+        if ntc and veh["rows"].get(("sensors", "1")):   # the file has curves to go to
+            veh["edit_curve_button"].grid()
+        else:
+            veh["edit_curve_button"].grid_remove()
+        for name in ("scale", "offset"):
+            row = veh["fields"][name][1]
+            row.enable(not ntc)
+            row.say(hint="Not used: the sensor curve gives the value" if ntc else VEHICLE_HINTS[name])
+
+    def veh_edit_curve():
+        """From an NTC channel to its sensor curve (Back returns to the channel)."""
+        line = veh["line"]
+        columns = veh["rows"][("channels", line)]
+        veh["came_from"] = (line, columns[1])
+        veh["jump_line"] = columns[VEHICLE_COLUMN_INDEX["channels"]["low_byte"]].replace("sensor", "")
+        veh_section.set("sensors")
+
+    def veh_back_to_channel():
+        line, _name = veh.pop("came_from")
+        veh["jump_line"] = line
+        veh_section.set("channels")
+
+    def veh_input_rules(columns):
+        """A wired (non-CAN) input has no CAN ID and always bit 8; a CAN input picks bit 0-7."""
+        can = columns[VEHICLE_COLUMN_INDEX["inputs"]["source"]].startswith("can")
+        bit_row, can_row = veh["fields"]["bit"][1], veh["fields"]["can_id"][1]
+        bit_row.entries[0][0].configure(values=VEHICLE_INPUT_BITS[:8] if can else VEHICLE_INPUT_BITS)
+        bit_row.enable(can)
+        bit_row.say(hint="Bit of the CAN byte (0-7)" if can else "8 = wired input (fixed)")
+        can_row.enable(can)
+        can_row.say(hint="The CAN message it is in" if can else "Only for a CAN source")
+
+    def veh_store(name):
+        """A field changed: check it and keep it in the line's values (bad text is shown, not kept)."""
+        if veh["filling"] or veh["line"] is None or (veh["section"], veh["line"]) in VEHICLE_LOCKED:
+            return
+        section, line = veh["section"], veh["line"]
+        text = veh["fields"][name][0].get().strip()
+        if section == "sensors" and name == "name":
+            if not re.fullmatch(r"[A-Za-z0-9_\-]{1,24}", text):
+                veh_form_note.configure(text="A curve name is one word: letters, digits, _ or - (up to 24) — not kept yet.")
+                return
+        elif name in ("scale", "offset") or (section == "sensors" and name != "type"):
+            try:
+                number = float(text)
+            except ValueError:
+                what = "A resistance" if name.startswith("r_") else "A value" if name.startswith("value") else name.capitalize()
+                veh_form_note.configure(text=f"{what} must be a number — not kept yet.")
+                return
+            if name.startswith("r_") and number <= 0:
+                veh_form_note.configure(text="A resistance must be above 0 — not kept yet.")
+                return
+        elif name == "can_id":
+            digits = text[2:] if text.lower().startswith("0x") else text
+            if not re.fullmatch(r"[0-9A-Fa-f]{1,8}", digits):
+                veh_form_note.configure(text="CAN ID in hex, e.g. 4A0 (0 = none) — not kept yet.")
+                return
+            number = int(digits, 16)
+            text = "0" if number == 0 else f"0x{number:03X}"   # the IC7's own style
+        elif name == "low_byte":
+            text = text.split()[0]   # 'sensor2  VDO_oil_pressure'
+        veh_form_note.configure(text="")
+        columns = veh["rows"][(section, line)]
+        index = VEHICLE_COLUMN_INDEX[section]
+        columns[index[name]] = text
+        if section == "sensors" and not curve_usable(columns):
+            veh_form_note.configure(text="Not a usable curve yet: give 3 different resistances above 0.")
+        if section == "channels" and name == "source":   # switching to/from an NTC sender: fit the low byte to it
+            if text in VEHICLE_NTC_SOURCES and columns[index["low_byte"]] not in VEHICLE_SENSOR_CURVES:
+                columns[index["low_byte"]] = "sensor1"
+            elif text not in VEHICLE_NTC_SOURCES and (not text.startswith("can") or columns[index["low_byte"]] in VEHICLE_SENSOR_CURVES):
+                columns[index["low_byte"]] = "0"
+            if not text.startswith("can"):
+                columns[index["can_id"]] = "0"
+            if text in VEHICLE_NTC_SOURCES:   # the curve gives the value: scale 1, offset 0
+                columns[index["scale"]], columns[index["offset"]] = "1", "0"
+        if section == "inputs" and name == "source":   # wired: bit 8, no CAN ID; CAN: a bit 0-7
+            if not text.startswith("can"):
+                columns[index["bit"]], columns[index["can_id"]] = "8", "0"
+            elif columns[index["bit"]] == "8":
+                columns[index["bit"]] = "0"
+        if name in ("source", "low_byte"):
+            veh_show_line(line)
+        else:
+            veh_refresh()
+
+    def veh_section_changed(*_args):
+        if not veh["rows"]:
+            return
+        if veh.get("jump_line") is None:   # switched by hand, not by Edit curve / Back
+            veh.pop("came_from", None)
+        veh_show_list()
+
+    veh_section.trace_add("write", veh_section_changed)
+
+    def veh_fill(vehicle_file, where, on_ic7=False):
+        veh["file"], veh["source"], veh["on_ic7"] = vehicle_file, where, on_ic7
+        veh["filling"] = True
+        veh_name.set(vehicle_file.setting("name", ""))
+        veh_can1.set(vehicle_file.setting("can1_speed", "500"))
+        veh_can2.set(vehicle_file.setting("can2_speed", "500"))
+        veh_s1.set("on" if vehicle_file.setting("s1_vr_relay", "0") == "1" else "off")
+        veh["filling"] = False
+        veh["head_loaded"] = veh_head_values()
+        veh["rows"], veh["loaded"] = {}, {}
+        has_sensors = bool(vehicle_file.rows("sensors"))
+        for section in ("channels", "inputs", "sensors"):
+            for columns in vehicle_file.rows(section):
+                if section == "sensors" and len(columns) == 7:   # IC7 without curve names or types
+                    columns = [columns[0], f"curve_{columns[0]}", "ntc"] + columns[1:]
+                elif section == "sensors" and len(columns) == 8:   # IC7 with names, without types
+                    columns = columns[:2] + ["ntc"] + columns[2:]
+                veh["rows"][(section, columns[0])] = [str(value) for value in columns]
+                veh["loaded"][(section, columns[0])] = [str(value) for value in columns]
+        for name, button in veh_tabs.items():
+            button.configure(state="normal" if name != "sensors" or has_sensors else "disabled")
+        veh["safe"], veh["keep_name"] = veh_snapshot(), False
+        if not has_sensors and veh_section.get() == "sensors":
+            veh_section.set("channels")
+        veh_show_list()
+
+    def veh_collect():
+        """The header and line values written back into the file's own lines."""
+        vehicle_file = veh["file"]
+        if vehicle_file is None:
+            raise ValueError("Read a setup from the IC7 or open a file first.")
+        head = veh_head_values()
+        vehicle_file.set_setting("name", head["name"])
+        vehicle_file.set_setting("can1_speed", head["can1"], "kbit/s: 250, 500 or 1000")
+        vehicle_file.set_setting("can2_speed", head["can2"], "kbit/s: 250, 500 or 1000")
+        vehicle_file.set_setting("s1_vr_relay", "1" if head["s1"] == "on" else "0", "1 = Lotus S1 VR speed relay on (output 1)")
+        for (section, _line), columns in veh["rows"].items():
+            vehicle_file.set_row(section, columns)
+        return vehicle_file
+
+    veh_tabs["channels"].configure(lit=True)
+
+    def veh_read():
+        if not veh_may_replace("Reading from the IC7"):
+            return
+
+        def worker():
+            status, data = vehicle_request(HOST, "GET", "/vehicle")
+            if status == 404:
+                raise RuntimeError("This IC7 has no vehicle file over Wi-Fi yet (needs firmware 6.14 or later).")
+            if status != 200:
+                raise RuntimeError(f"Could not read the vehicle setup from the IC7 at {HOST}.")
+            text = data.decode("utf-8", errors="replace")
+            vehicle_file = VehicleFile.read_ok(text)
+            veh_keep_copy(text, vehicle_file.setting("name", ""))
+            ui(veh_fill, vehicle_file, "the IC7", True)
+            log(f"Done — vehicle setup read from the IC7: {vehicle_file.setting('name', '?')}")
+        start(worker)
+
+    def veh_open():
+        if not veh_may_replace("Opening a file"):
+            return
+        folder = veh["folder"] or (str(VEHICLE_COPIES) if VEHICLE_COPIES.is_dir() else "")   # the kept copies first
+        path = filedialog.askopenfilename(parent=root, title="Open a vehicle setup", **({"initialdir": folder} if folder else {}),
+                                          filetypes=[("Vehicle setup", "*.txt"), ("All files", "*")])
+        if not path:
+            return
+        veh["folder"] = os.path.dirname(path)
+        try:
+            with open(path, encoding="utf-8", errors="replace") as handle:
+                veh_fill(VehicleFile.read_ok(handle.read()), os.path.basename(path))
+        except (OSError, ValueError) as error:
+            messagebox.showerror(APP_NAME, str(error), parent=root)
+
+    def veh_save():
+        if veh["file"] is not None:
+            veh_suggest_name()
+        try:
+            text = veh_collect().text()
+        except ValueError as error:
+            messagebox.showerror(APP_NAME, str(error), parent=root)
+            return
+        suggested = "vehicle_" + re.sub(r"[^A-Za-z0-9]+", "_", veh_name.get().strip() or "setup") + ".txt"
+        path = filedialog.asksaveasfilename(parent=root, title="Save the vehicle setup", initialfile=suggested,
+                                            defaultextension=".txt", filetypes=[("Vehicle setup", "*.txt")])
+        if path:
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(text)
+            veh["safe"], veh["folder"] = veh_snapshot(), os.path.dirname(path)
+            log(f"Done — vehicle setup saved to {path}")
+
+    def veh_wait_apply():
+        """Poll GET /vehicle/apply until the dash has taken the setup (it reports back in a few seconds)."""
+        deadline = time.time() + 70
+        while time.time() < deadline:
+            time.sleep(1)
+            reply = vehicle_json(HOST, "GET", "/vehicle/apply", timeout=5)
+            if reply.get("state") == "running":
+                continue
+            if reply.get("state") == "done":
+                log(f"Done — {reply.get('message', 'setup applied')}")
+                ui(veh_say, reply.get("message", "Applied on the dash."), "ok")
+                return
+            raise RuntimeError(reply.get("message") or reply.get("error") or "The dash did not apply the setup.")
+        raise RuntimeError("The dash did not report back within a minute.")
+
+    def veh_mark_sent(sent_rows, sent_head, sent_safe):
+        """What was sent is the new starting point: the change marks go (edits made while sending stay marked)."""
+        veh["loaded"], veh["head_loaded"], veh["on_ic7"], veh["source"] = sent_rows, sent_head, True, "the IC7"
+        veh["safe"] = sent_safe
+        message, tone = veh_status.cget("text"), veh["status_tone"]
+        veh_refresh()
+        if not veh_changes():
+            veh_say(message, tone)
+
+    def veh_send():
+        if veh["file"] is not None:
+            veh_suggest_name()
+        try:
+            text = veh_collect().text()
+        except ValueError as error:
+            messagebox.showerror(APP_NAME, str(error), parent=root)
+            return
+        if not messagebox.askyesno(APP_NAME, "Send this setup to the IC7 and apply it on the dash?\n\n"
+                                             "The IC7 checks every line first and keeps the current setup for "
+                                             "'Restore previous'.", parent=root):
+            return
+
+        sent_rows = {key: list(columns) for key, columns in veh["rows"].items()}
+        sent_head, sent_safe = veh_head_values(), veh_snapshot()
+
+        def worker():
+            reply = vehicle_json(HOST, "POST", "/vehicle", text.encode("utf-8"))
+            if not reply.get("ok"):
+                problems = reply.get("problems") or [reply.get("error", "refused")]
+                for problem in problems:
+                    log(f"  problem: {problem}")
+                raise RuntimeError("The IC7 did not save the setup:\n\n" + "\n".join(problems))
+            log(f"Uploaded — vehicle setup '{reply.get('name')}' saved on the IC7.")
+            ui(veh_say, "Saved on the IC7, applying on the dash…", "muted")
+            reply = vehicle_json(HOST, "POST", "/vehicle/apply")
+            if not reply.get("ok"):
+                raise RuntimeError("Saved on the IC7, but the dash did not take it yet: " + reply.get("error", "apply refused")
+                                   + "\n\nPress Send and apply again to retry.")
+            log("Sending the setup to the dash (CAN bus and front lamps)…")
+            veh_wait_apply()
+            ui(veh_mark_sent, sent_rows, sent_head, sent_safe)
+        start(worker)
+
+    def veh_restore():
+        info = vehicle_json(HOST, "GET", "/vehicle/info", timeout=5)
+        backup = info.get("backup") if info.get("ok") is not False else ""
+        if not backup:
+            messagebox.showinfo(APP_NAME, "The IC7 has no earlier setup to restore.", parent=root)
+            return
+        unsaved = veh_unsaved()
+        if not messagebox.askyesno(APP_NAME, (f"{unsaved} Restoring will replace them.\n\n" if unsaved else "")
+                                             + f"Put back the earlier setup '{backup}' and apply it on the dash?\n\n"
+                                             f"(The current one, '{info.get('name', '?')}', becomes the one to restore.)", default="no" if unsaved else "yes", parent=root):
+            return
+
+        def worker():
+            reply = vehicle_json(HOST, "POST", "/vehicle/restore")
+            if not reply.get("ok"):
+                raise RuntimeError(reply.get("error", "Restore refused."))
+            log(f"Restored '{reply.get('name')}' on the IC7.")
+            reply = vehicle_json(HOST, "POST", "/vehicle/apply")
+            if not reply.get("ok"):
+                raise RuntimeError(reply.get("error", "Apply refused."))
+            veh_wait_apply()
+            status, data = vehicle_request(HOST, "GET", "/vehicle")
+            if status == 200:
+                ui(veh_fill, VehicleFile.read_ok(data.decode("utf-8", errors="replace")), "the IC7", True)
+        start(worker)
+
+    veh_read_btn.configure(command=veh_read)
+    veh_open_btn.configure(command=veh_open)
+    veh_save_btn.configure(command=veh_save)
+    veh_send_btn.configure(command=veh_send)
+    veh_restore_btn.configure(command=veh_restore)
+
+    # The tab is only for IC7 firmware that has the vehicle file (GET /vehicle/info answers): older firmware
+    # never shows it. Checked each time a unit connects, so changing to an older unit hides it again.
+    vehicle_support = {"ok": False}
+
+    def vehicle_tab_state(enabled):
+        if not vehicle_support["ok"]:
+            if str(nb.select()) == str(page_veh):
+                nb.select(tab_repo)
+            nb.hide(page_veh)
+        else:
+            nb.tab(page_veh, state="normal" if enabled else "disabled")
+
+    def vehicle_tab_probe():
+        def worker():
+            reply = vehicle_json(HOST, "GET", "/vehicle/info", timeout=4)
+            vehicle_support["ok"] = reply.get("ok") is True
+            ui(vehicle_tab_state, bool(mon.get("unit")) or debug["unlocked"])
+        threading.Thread(target=worker, daemon=True).start()
+
+    page_set, tab_set = tab_set, scroll_page(tab_set)   # page_set = the notebook page
+    # ---------- IC7 Settings tab (the IC7's own system settings over Wi-Fi, firmware 6.13+) ----------
+    # GET /settings lists every setting with its name, choices or limits, value and when it applies; the rows
+    # are drawn from that list, so a setting added to the IC7 later appears here by itself. POST /settings takes
+    # only the changed values: the IC7 checks them all first and saves them the way its own menu does.
+    # GET /media/<file> and POST /update?name=<file> are the start-up pictures and video.
+    ic7set = {"settings": [], "rows": {}, "blocks": {"main": [], "more": []}, "view": "main", "columns": 0,
+              "info": {}, "images": {}, "loading": False, "job": False, "tone": "muted"}
+    # The start-up pictures and video live on the Boot & Logo Screens tab (every firmware, over SSH): no
+    # second copy here. Left empty so the code below has nothing to build.
+    IC7_SETTINGS_MEDIA = ()
+    IC7_SETTINGS_LEFT_OUT = ("CAN2",)        # groups not shown: the CAN2 speed belongs to the vehicle setup
+    IC7_SETTINGS_PREVIEW = (340, 204)        # 800 x 480 dash
+
+    tab_set.rowconfigure(0, weight=1)
+    tab_set.columnconfigure(0, weight=1)
+    ic7_page = tk.Frame(tab_set, bg=WEB["bg"], padx=16, pady=12)
+    ic7_page.grid(row=0, column=0, sticky="nsew")
+    ic7_head = WebCard(ic7_page)
+    ic7_head.pack(fill="x")
+    ic7_head.columnconfigure(0, weight=1)
+    ic7_title = web_label(ic7_head, "IC7 settings", WEB_TITLE)
+    ic7_title.grid(row=0, column=0, sticky="w", padx=16, pady=(8, 0))
+    ic7_detail = web_label(ic7_head, "Park the car with the ignition on.", WEB_SMALL, "muted")
+    ic7_detail.grid(row=1, column=0, sticky="w", padx=16, pady=(0, 8))
+    ic7_status = web_label(ic7_head, "", WEB_FONT, "muted")
+    ic7_status.grid(row=0, column=1, rowspan=2, sticky="e", padx=16)
+
+    ic7_switch = tk.Frame(ic7_page, bg=WEB["bg"])
+    ic7_switch.pack(fill="x", pady=(8, 8))
+    ic7_view_buttons = {}
+    for ic7_view_name, ic7_view_text in (("main", "SETTINGS"), ("more", "MORE SETTINGS")):
+        ic7_view_buttons[ic7_view_name] = WebButton(ic7_switch, ic7_view_text, lambda view=ic7_view_name: ic7_show_view(view), tall=0.85)
+        ic7_view_buttons[ic7_view_name].pack(side="left", padx=(0, 6))
+    ic7_view_buttons["main"].configure(lit=True)
+
+    ic7_actions = tk.Frame(ic7_page, bg=WEB["bg"])
+    ic7_actions.pack(side="bottom", fill="x", pady=(8, 0))
+    ic7_reload_btn = WebButton(ic7_actions, "RELOAD FROM IC7", tall=1.15)
+    ic7_save_btn = WebButton(ic7_actions, "SAVE TO IC7", primary=True, tall=1.15)
+    ic7_save_btn.configure(state="disabled")
+    for ic7_place, ic7_button in enumerate((ic7_reload_btn, ic7_save_btn)):
+        ic7_actions.columnconfigure(ic7_place, weight=1, uniform="actions")
+        ic7_button.grid(row=0, column=ic7_place, sticky="ew", padx=(0, 5) if ic7_place == 0 else (5, 0))
+
+    # the settings scroll between the buttons, so Save is always in sight
+    ic7_scroll = tk.Frame(ic7_page, bg=WEB["bg"])
+    ic7_scroll.pack(fill="both", expand=True)
+    ic7_canvas = tk.Canvas(ic7_scroll, bg=WEB["bg"], highlightthickness=0, width=1, height=360, yscrollincrement=24)
+    ic7_bar = ttk.Scrollbar(ic7_scroll, orient="vertical", command=ic7_canvas.yview)
+    ic7_canvas.configure(yscrollcommand=ic7_bar.set)
+    ic7_bar.pack(side="right", fill="y", padx=(6, 0))
+    ic7_canvas.pack(side="left", fill="both", expand=True)
+    ic7_body = tk.Frame(ic7_canvas, bg=WEB["bg"])
+    ic7_window = ic7_canvas.create_window((0, 0), window=ic7_body, anchor="nw")
+    ic7_rows_frame = tk.Frame(ic7_body, bg=WEB["bg"])
+    ic7_rows_frame.pack(fill="x")
+    ic7_column_frames = [tk.Frame(ic7_rows_frame, bg=WEB["bg"]) for _column in range(3)]
+    ic7_media_frame = tk.Frame(ic7_body, bg=WEB["bg"])
+
+    def ic7_wheel(event):
+        if ic7_body.winfo_reqheight() > ic7_canvas.winfo_height():
+            ic7_canvas.yview_scroll(-2 if getattr(event, "delta", 0) > 0 or getattr(event, "num", 0) == 4 else 2, "units")
+        return "break"   # also keeps the wheel from changing the list it happens to be over
+
+    def ic7_bind_wheel(widget):
+        for event in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            widget.bind(event, ic7_wheel)
+        for child in widget.winfo_children():
+            ic7_bind_wheel(child)
+
+    def ic7_say(text, tone="muted"):
+        ic7set["tone"] = tone
+        ic7_status.configure(text=text, fg=WEB[tone])
+
+    # ---------- values ----------
+    def ic7_row_shown(setting_id):
+        """The dash uses screen slots 1 to the number of driving screens; the others keep their screen, unseen."""
+        slot = re.fullmatch(r"screen_(\d)", setting_id)
+        if not slot or "screen_count" not in ic7set["rows"]:
+            return True
+        count = ic7_value("screen_count")
+        return not isinstance(count, int) or int(slot.group(1)) <= count
+
+    def ic7_value(setting_id):
+        """The value as the IC7 wants it; None = not known yet, or a number that isn't allowed."""
+        entry = ic7set["rows"][setting_id]
+        if entry["values"] is not None:
+            place = entry["field"].current()
+            return entry["values"][place] if 0 <= place < len(entry["values"]) else None
+        setting = entry["setting"]
+        try:
+            number = float(entry["variable"].get().strip().replace(",", "."))
+            steps = (number - setting["min"]) / (setting.get("step") or 1)
+        except ValueError:
+            return None
+        if not setting["min"] <= number <= setting["max"] or abs(steps - round(steps)) > 1e-6:
+            return None
+        return int(number) if number == int(number) else number
+
+    def ic7_number_wrong(setting_id):
+        return ic7set["rows"][setting_id]["values"] is None and ic7_value(setting_id) is None
+
+    def ic7_changes():
+        """{id: new value} for what differs from the IC7."""
+        changes = {}
+        for setting_id, entry in ic7set["rows"].items():
+            value = ic7_value(setting_id)
+            if value is not None and value != entry["setting"]["value"] and ic7_row_shown(setting_id):
+                changes[setting_id] = value
+        return changes
+
+    def ic7_refresh():
+        changes = ic7_changes()
+        wrong = [entry["setting"]["label"] for setting_id, entry in ic7set["rows"].items() if ic7_number_wrong(setting_id)]
+        for setting_id, entry in ic7set["rows"].items():
+            entry["row"].mark(setting_id in changes or ic7_number_wrong(setting_id))
+        ic7_save_btn.configure(state="normal" if changes and not wrong and not ic7set["job"] else "disabled")
+        if not ic7set["rows"]:
+            return
+        if wrong:
+            ic7_say(f"{wrong[0]}: not an allowed number", "bad")
+        elif changes:
+            in_view = {row_id for row_id, entry in ic7set["rows"].items() if entry["view"] == ic7set["view"]}
+            elsewhere = sum(setting_id not in in_view for setting_id in changes)
+            other = "More settings" if ic7set["view"] == "main" else "Settings"
+            ic7_say(f"{len(changes)} change{'' if len(changes) == 1 else 's'}, not on the IC7 yet"
+                    + (f" ({elsewhere} under {other})" if elsewhere else ""), "accent")
+        else:
+            ic7_say("Same as on the IC7", "ok")
+
+    def ic7_edited(setting_id):
+        if setting_id == "screen_count":
+            ic7_flow()
+        ic7_refresh()
+
+    # ---------- drawing the rows ----------
+    def ic7_add_row(setting, view):
+        row = WebRow(ic7_rows_frame, setting["label"], "")
+        variable, value = tk.StringVar(), setting["value"]
+        hint = f"Applies {setting['apply']}" if setting.get("apply") else ""
+        entry = {"setting": setting, "row": row, "variable": variable, "values": None, "view": view}
+        if setting["kind"] == "choice":
+            values = [choice["value"] for choice in setting["choices"]]
+            labels = [str(choice["label"]) for choice in setting["choices"]]
+            if value not in values:   # not read yet, or no longer offered (e.g. a screen since removed)
+                values.insert(0, None)
+                labels.insert(0, "(not known yet)" if value is None else f"{value} (not available)")
+                place = 0
+            else:
+                place = values.index(value)
+        else:
+            step, unit = setting.get("step") or 1, setting.get("unit") or ""
+            count = round((setting["max"] - setting["min"]) / step)
+            values = labels = None
+            if count <= 20:           # a short range is a list, as on the IC7's own page
+                values = [setting["min"] + place * step for place in range(count + 1)]
+                labels = [f"{number:g} {unit}".strip() for number in values]
+                if value not in values:
+                    values.insert(0, None)
+                    labels.insert(0, "(not known yet)" if value is None else f"{value:g} {unit}".strip())
+                    place = 0
+                else:
+                    place = values.index(value)
+            else:
+                hint = f"{setting['min']:g} to {setting['max']:g}{' ' + unit if unit else ''}. {hint}"
+        if values is not None:
+            entry["values"] = values
+            width = max(12, max(WEB_FONT.measure(label) for label in labels) // WEB_FONT.measure("0") + 2)
+            entry["field"] = row.choice(variable, labels, width, lambda: ic7_edited(setting["id"]))
+            entry["field"].current(place)
+        else:
+            variable.set("" if value is None else f"{value:g}")
+            entry["field"] = row.entry(variable, 10)
+            variable.trace_add("write", lambda *_a: ic7_edited(setting["id"]) if setting["id"] in ic7set["rows"] else None)
+        row.say(hint=hint)
+        ic7set["rows"][setting["id"]] = entry
+        ic7set["blocks"][view].append((row, setting["id"]))
+
+    def ic7_fill(data, keep=None):
+        """Draw the IC7's list. keep = {id: value} edits to put back on top (made while saving)."""
+        top = ic7_canvas.yview()[0]
+        ic7set["rows"].clear()
+        for blocks in ic7set["blocks"].values():
+            for widget, _setting_id in blocks:
+                widget.destroy()
+            blocks.clear()
+        ic7set["settings"], ic7set["info"] = data["settings"], data.get("info") or {}
+        groups = {"main": None, "more": None}
+        for setting in ic7set["settings"]:
+            group, view = setting.get("group", ""), "more" if setting.get("more") else "main"
+            if group in IC7_SETTINGS_LEFT_OUT or setting.get("kind") not in ("choice", "number"):
+                continue
+            if group != groups[view]:
+                groups[view] = group
+                ic7set["blocks"][view].append((web_label(ic7_rows_frame, group.upper(), WEB_BOLD, "muted", "bg"), None))
+            ic7_add_row(setting, view)
+        for setting_id, value in (keep or {}).items():
+            entry = ic7set["rows"].get(setting_id)
+            if entry and entry["values"] is None:
+                entry["variable"].set(f"{value:g}")
+            elif entry and value in entry["values"]:
+                entry["field"].current(entry["values"].index(value))
+        info = ic7set["info"]
+        ic7_title.configure(text=info.get("wifi") or "IC7 settings")
+        facts = (("Software", "version"), ("serial", "serial"), ("hardware", "hardware"), ("vehicle", "vehicle_config"))
+        ic7_detail.configure(text="  ·  ".join(f"{name} {info[key]}" for name, key in facts if info.get(key) not in (None, "")))
+        if not ic7set["blocks"]["more"] and ic7set["view"] == "more":
+            ic7_show_view("main")
+        ic7_view_buttons["more"].configure(state="normal" if ic7set["blocks"]["more"] else "disabled")
+        ic7_flow()
+        ic7_bind_wheel(ic7_rows_frame)
+        ic7_refresh()
+        if data.get("locked"):
+            ic7_say(data["locked"], "bad")
+        root.update_idletasks()
+        ic7_canvas.yview_moveto(top)
+
+    def ic7_flow():
+        """Share the rows over 1, 2 or 3 columns of about the same height; a heading stays with its first row."""
+        columns = ic7set["columns"] or 1
+        for blocks in ic7set["blocks"].values():
+            for widget, _setting_id in blocks:
+                widget.pack_forget()
+        shown = [(widget, setting_id) for widget, setting_id in ic7set["blocks"][ic7set["view"]]
+                 if setting_id is None or ic7_row_shown(setting_id)]
+        groups = []               # [widgets that stay together, height]
+        for place, (widget, setting_id) in enumerate(shown):
+            height = widget.winfo_reqheight() + 8
+            if place and shown[place - 1][1] is None:
+                groups[-1][0].append(widget)
+                groups[-1][1] += height
+            else:
+                groups.append([[widget], height])
+
+        def share(limit):
+            shares, used = [[]], 0
+            for widgets, height in groups:
+                if shares[-1] and used + height > limit:
+                    shares.append([])
+                    used = 0
+                shares[-1] += widgets
+                used += height
+            return shares
+        limit = sum(height for _widgets, height in groups) // columns
+        while len(share(limit)) > columns:
+            limit += 8
+        shares = share(limit)
+        headings = {widget for widget, setting_id in shown if setting_id is None}
+        # a column that carries on a group (no heading of its own) starts one heading lower, so its first
+        # row lines up with the first row beside it instead of sitting above it
+        tops = [share_[0] for share_ in shares[:columns] if share_]
+        heading_room = (max((w.winfo_reqheight() for w in tops if w in headings), default=0) + 10
+                        if any(w in headings for w in tops) else 0)
+        for place, frame in enumerate(ic7_column_frames):
+            ic7_rows_frame.columnconfigure(place, weight=1 if place < columns else 0, uniform="columns" if place < columns else "")
+            if place >= columns:
+                frame.grid_forget()
+                continue
+            frame.grid(row=0, column=place, sticky="new", padx=(0 if place == 0 else 7, 0 if place == columns - 1 else 7))
+            for spot, widget in enumerate(shares[place] if place < len(shares) else ()):
+                top = heading_room if spot == 0 and widget not in headings else 0
+                widget.pack(in_=frame, fill="x", pady=(6, 4) if widget in headings else (top, 8))
+                widget.lift()
+        if ic7set["view"] == "main":
+            ic7_media_frame.pack(fill="x", pady=(10, 0))
+        else:
+            ic7_media_frame.pack_forget()
+        for place, card in enumerate(ic7_media_cards.values()):
+            card["card"].grid(row=1 + place // columns, column=place % columns, sticky="nsew", pady=(0, 8),
+                              padx=(0 if place % columns == 0 else 7, 0 if place % columns == columns - 1 else 7))
+        for place in range(3):
+            ic7_media_frame.columnconfigure(place, weight=1 if place < columns else 0, uniform="columns" if place < columns else "")
+
+    def ic7_show_view(view):
+        ic7set["view"] = view
+        for name, button in ic7_view_buttons.items():
+            button.configure(lit=name == view)
+        ic7_flow()
+        ic7_refresh()
+        ic7_canvas.yview_moveto(0)
+
+    def ic7_resized(event):
+        ic7_canvas.itemconfigure(ic7_window, width=event.width)
+        columns = 3 if event.width >= 1500 else 2 if event.width >= 1000 else 1
+        if columns != ic7set["columns"]:
+            ic7set["columns"] = columns
+            ic7_flow()
+
+    ic7_canvas.bind("<Configure>", ic7_resized)
+    ic7_body.bind("<Configure>", lambda _e: ic7_canvas.configure(
+        scrollregion=(0, 0, ic7_body.winfo_width(), max(ic7_body.winfo_reqheight(), 1))))
+
+    # ---------- start-up pictures and video ----------
+    ic7_media_cards = {}
+    ic7_media_link = web_label(ic7_media_frame, "Start-up pictures and video (boot logo, ignition-off logo, welcome "
+                                                "video): on the Boot & Logo Screens tab  →", WEB_FONT, "accent", "bg")
+    ic7_media_link.configure(cursor="hand2")
+    ic7_media_link.bind("<Button-1>", lambda _e: nb.select(tab_assets))
+    ic7_media_link.grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 6))
+    for ic7_file, ic7_name, ic7_hint, _kind, _limit in IC7_SETTINGS_MEDIA:
+        ic7_card = WebCard(ic7_media_frame)
+        web_label(ic7_card, ic7_name).pack(anchor="w", padx=16, pady=(8, 0))
+        ic7_hint_label = web_label(ic7_card, ic7_hint, WEB_SMALL, "muted")
+        ic7_hint_label.configure(width=1)
+        ic7_hint_label.bind("<Configure>", lambda event: event.widget.configure(wraplength=max(120, event.width - 4)))
+        ic7_hint_label.pack(fill="x", padx=16)
+        ic7_box = tk.Frame(ic7_card, bg="#000000", width=IC7_SETTINGS_PREVIEW[0], height=IC7_SETTINGS_PREVIEW[1])
+        ic7_box.pack(padx=16, pady=8)
+        ic7_box.pack_propagate(False)
+        ic7_picture = tk.Label(ic7_box, bg="#000000", fg=WEB["muted"], font=WEB_SMALL, text="")
+        ic7_picture.pack(fill="both", expand=True)
+        ic7_card_buttons = tk.Frame(ic7_card, bg=WEB["panel"])
+        ic7_card_buttons.pack(fill="x", padx=16)
+        ic7_choose = WebButton(ic7_card_buttons, "CHOOSE NEW FILE", lambda name=ic7_file: ic7_send_media(name), tall=0.85, background="panel")
+        ic7_choose.pack(side="left", fill="x", expand=True)
+        ic7_play = None
+        if ic7_file.endswith(".mp4"):
+            ic7_play = WebButton(ic7_card_buttons, "PLAY", lambda: ic7_play_video(), tall=0.85, background="panel")
+            ic7_play.configure(state="disabled")
+            ic7_play.pack(side="left", padx=(8, 0))
+        ic7_note = web_label(ic7_card, "", WEB_SMALL, "muted")
+        ic7_note.pack(fill="x", padx=16, pady=(4, 8))
+        ic7_media_cards[ic7_file] = {"card": ic7_card, "picture": ic7_picture, "choose": ic7_choose, "play": ic7_play, "note": ic7_note}
+
+    def ic7_play_video():
+        """Tk can't play video, so the browser does."""
+        import webbrowser
+        webbrowser.open(f"http://{HOST}/media/welcome.mp4")
+
+    def ic7_media_show(name, status, data, still):
+        """The file now on the IC7: the picture itself, or a still from the video."""
+        card = ic7_media_cards[name]
+        image = make_preview(still, *IC7_SETTINGS_PREVIEW) if still else None
+        ic7set["images"][name] = image   # Tk needs the reference kept
+        text = ("No answer from the IC7" if status == 0 else "None on this IC7" if status != 200 else
+                "" if image else f"On the IC7 ({len(data) / 1024:.0f} KB), no preview here")
+        card["picture"].configure(image=image or "", text=text)
+        if card["play"]:
+            card["play"].configure(state="normal" if status == 200 else "disabled")
+
+    def ic7_video_still(data):
+        """One frame of the video as PNG bytes, if ffmpeg is there."""
+        ffmpeg = find_ffmpeg()
+        if not ffmpeg:
+            return None
+        handle, path = tempfile.mkstemp(suffix=".mp4")
+        try:
+            with os.fdopen(handle, "wb") as video:
+                video.write(data)
+            for seconds in ("1", "0"):   # a very short video has nothing at 1 s
+                result = subprocess.run([ffmpeg, "-loglevel", "error", "-ss", seconds, "-i", path, "-frames:v", "1",
+                                         "-f", "image2pipe", "-c:v", "png", "-"], capture_output=True, timeout=20,
+                                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                if result.stdout:
+                    return result.stdout
+        except (OSError, subprocess.SubprocessError):
+            pass
+        finally:
+            os.unlink(path)
+        return None
+
+    def ic7_media_load(names=None):
+        """Runs in a worker thread."""
+        for name in names or list(ic7_media_cards):
+            status, data = vehicle_request(HOST, "GET", f"/media/{name}", timeout=20)
+            still = None if status != 200 else ic7_video_still(data) if name.endswith(".mp4") else data
+            ui(ic7_media_show, name, status, data, still)
+
+    def ic7_send_media(name):
+        _file, title, _hint, kind, limit = next(item for item in IC7_SETTINGS_MEDIA if item[0] == name)
+        if ic7_busy():
+            return
+        kinds = [("Videos", "*.mp4 *.mov *.m4v *.avi *.mkv *.webm")] if kind == "mp4" else [("Pictures", "*.png *.jpg *.jpeg *.bmp *.webp")]
+        path = filedialog.askopenfilename(parent=root, title=f"Choose a new file: {title}", filetypes=kinds + [("All files", "*")])
+        if not path or not messagebox.askyesno(
+                APP_NAME, f"Replace the {title[0].lower() + title[1:]} on the IC7 with {os.path.basename(path)}?\n\n"
+                          "It is converted to the dash's size first if it needs it. The one on the IC7 now is not kept.", parent=root):
+            return
+        note = ic7_media_cards[name]["note"]
+
+        def say(text, tone="muted"):
+            note.configure(text=text, fg=WEB[tone])
+        say("Checking the file…")
+
+        def worker():
+            try:
+                good, message, ready = check_asset_file(path, kind, limit, name)
+                if not good:
+                    raise RuntimeError(message.lstrip("✗ "))
+                log(message)
+                ui(say, "Sending to the IC7…")
+                with open(ready, "rb") as handle:
+                    data = handle.read()
+                reply = vehicle_json(HOST, "POST", f"/update?name={name}", data, timeout=90)
+                if reply.get("state") != "done":
+                    raise RuntimeError(reply.get("error") or reply.get("message") or "The IC7 did not take the file.")
+            except Exception:
+                ui(say, "Not replaced", "bad")
+                raise
+            log(f"Done — {title} replaced on the IC7.")
+            ui(say, "Replaced on the IC7", "ok")
+            ic7_media_load([name])
+        ic7_run(worker)
+
+    # ---------- reading and saving ----------
+    def ic7_busy():
+        if state["busy"] or ic7set["job"]:
+            messagebox.showinfo(APP_NAME, "Genie is still busy with the last job. Try again in a moment.", parent=root)
+            return True
+        return False
+
+    def ic7_run(worker):
+        """A Genie job with Save off until it ends."""
+        def ended():
+            ic7set["job"] = False
+            changes, tone, text = ic7_changes(), ic7set["tone"], ic7_status.cget("text")
+            ic7_refresh()
+            if not changes:
+                ic7_say(text, tone)    # keep "Saved" in sight
+
+        def job():
+            try:
+                worker()
+            finally:
+                ui(ended)
+        ic7set["job"] = True
+        ic7_save_btn.configure(state="disabled")
+        start(job)
+
+    def ic7_unsaved():
+        """'You have 2 changes …' when something would be lost, else ''."""
+        count = len(ic7_changes())
+        return f"You have {count} change{'' if count == 1 else 's'} that {'is' if count == 1 else 'are'} not on the IC7." if count else ""
+
+    def ic7_read(timeout=8):
+        data = vehicle_json(HOST, "GET", "/settings", timeout=timeout)
+        return data if isinstance(data.get("settings"), list) else None
+
+    def ic7_load_quietly():
+        """When the tab is opened or a unit connects: read again unless there are edits to lose."""
+        if ic7set["loading"] or ic7set["job"] or ic7_changes():
+            return
+        ic7set["loading"] = True
+
+        def worker():
+            data = ic7_read()
+
+            def show():
+                ic7set["loading"] = False
+                if data is None:
+                    ic7_say("The IC7 is not answering", "bad")
+                elif not ic7_changes() and not ic7set["job"]:   # nothing edited while it was read
+                    ic7_fill(data)
+            ui(show)
+            if data is not None:
+                ic7_media_load()
+        threading.Thread(target=worker, daemon=True).start()
+
+    def ic7_reload():
+        unsaved = ic7_unsaved()
+        if ic7_busy() or (unsaved and not messagebox.askyesno(
+                APP_NAME, f"{unsaved}\n\nReading from the IC7 will replace them. Carry on?", default="no", icon="warning", parent=root)):
+            return
+
+        def worker():
+            data = ic7_read()
+            if data is None:
+                raise RuntimeError(f"Could not read the settings from the IC7 at {HOST}.")
+            ui(ic7_fill, data)
+            ic7_media_load()
+            log("Done — settings read from the IC7.")
+        ic7_run(worker)
+
+    def ic7_save():
+        sent = ic7_changes()
+        if not sent or ic7_busy():
+            return
+        names = {setting["id"]: setting["label"] for setting in ic7set["settings"]}
+        ic7_say("Saving…")
+
+        def worker():
+            try:
+                reply = vehicle_json(HOST, "POST", "/settings", json.dumps(sent).encode("utf-8"))
+                if not reply.get("ok"):
+                    problem = reply.get("error") or "refused"
+                    for setting_id, label in names.items():   # "gear_1: 0 to 999 …" reads better with the name
+                        problem = re.sub(rf"(^|; ){re.escape(setting_id)}:", lambda found: f"{found.group(1)}{label}:", problem)
+                    raise RuntimeError(f"The IC7 did not save the settings:\n\n{problem}")
+            except Exception:
+                ui(ic7_say, "Not saved", "bad")
+                raise
+            log("Uploaded — IC7 settings saved: " + ", ".join(names[setting_id] for setting_id in sent))
+            # some settings go through the dash's PIC, which reports them back a moment later
+            deadline, data, waiting = time.time() + 8, None, list(sent)
+            while waiting and time.time() < deadline:
+                time.sleep(0.8)
+                data = ic7_read(timeout=4) or data
+                if data:
+                    now = {setting["id"]: setting["value"] for setting in data["settings"]}
+                    waiting = [setting_id for setting_id in sent if now.get(setting_id) != sent[setting_id]]
+
+            def show():
+                edits = {setting_id: value for setting_id, value in ic7_changes().items() if sent.get(setting_id) != value}
+                if data:
+                    ic7_fill(data, edits)
+                if waiting:
+                    ic7_say("Saved, but the IC7 doesn't show it yet: press Reload", "bad")
+                    log("WARNING: the IC7 took the settings but doesn't show these yet: " + ", ".join(names[setting_id] for setting_id in waiting))
+                else:
+                    ic7_say(f"Saved: {len(sent)} setting{'' if len(sent) == 1 else 's'}", "ok")
+                    log("Done — the IC7 shows the new settings.")
+            ui(show)
+        ic7_run(worker)
+
+    ic7_reload_btn.configure(command=ic7_reload)
+    ic7_save_btn.configure(command=ic7_save)
+    settings_buttons = [ic7_reload_btn] + [card["choose"] for card in ic7_media_cards.values()]
+    ic7_bind_wheel(ic7_media_frame)
+    for ic7_event in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+        ic7_canvas.bind(ic7_event, ic7_wheel)
+        ic7_body.bind(ic7_event, ic7_wheel)
+
+    # The tab is only for firmware that has GET /settings (6.13+). Checked each time a unit connects,
+    # so changing to an older unit hides it again.
+    settings_support = {"ok": False}
+
+    def settings_tab_state(enabled):
+        if not settings_support["ok"]:
+            if str(nb.select()) == str(page_set):
+                nb.select(tab_repo)
+            nb.hide(page_set)
+        else:
+            nb.tab(page_set, state="normal" if enabled else "disabled")
+
+    def settings_tab_probe():
+        def worker():
+            data = ic7_read(timeout=4)
+
+            def show():
+                settings_support["ok"] = data is not None
+                settings_tab_state(bool(mon.get("unit")) or debug["unlocked"])
+                if data is not None:
+                    ic7_load_quietly()
+            ui(show)
+        threading.Thread(target=worker, daemon=True).start()
+
+    nb.bind("<<NotebookTabChanged>>",
+            lambda _e: ic7_load_quietly() if str(nb.select()) == str(page_set) else None, add="+")
+
     # ---------- wiring ----------
     all_buttons = [add_btn, rm_btn, token_btn, join_btn, check_btn, install_sel_btn,
                    install_all_btn, refresh_btn, install_zip_btn, active_btn, dl_sel_btn, dl_all_btn, delete_btn, reboot_btn, restart_btn,
                    mac_read_btn, mac_save_btn, lapdata_btn, trk_download_btn, trk_upload_btn,
                    cfg_refresh_btn, cfg_dl_btn, cfg_dl_all_btn, cfg_backup_btn, cfg_restore_btn, cfg_up_btn, cfg_del_btn, sys_btn, fw_browse_btn]
+    all_buttons += settings_buttons   # IC7 Settings tab
+    all_buttons += vehicle_buttons   # Vehicle Setup tab
 
     def set_buttons():
         busy = state["busy"]
