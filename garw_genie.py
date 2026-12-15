@@ -8562,7 +8562,25 @@ def run_gui(initial_zip: Optional[str] = None):
 
     # ---------- USB devices on the unit (GET /usbports, newer firmware) ----------
     USB_KIND_LABELS = {"tpms": "Tire receiver (TPMS)", "serial": "Serial adapter", "wifi": "Wi-Fi adapter",
-                       "hub": "USB hub", "camera": "Camera", "other": "Other"}
+                       "bluetooth": "Bluetooth", "hub": "USB hub", "camera": "Camera", "other": "Other"}
+
+    def usb_report(reply) -> Optional[Tuple[list, list, list]]:
+        """(ports, devices, warnings) from GET /usbports, or None if it isn't one. The unit nests each port's
+        devices inside it ({"ports": [{"port": 0, "name": "Port 0", "otg": true, "devices": [...]}]}) and puts a
+        warning on the device it concerns; a flat top-level "devices" / "warning" is read as well."""
+        if not isinstance(reply, dict) or not isinstance(reply.get("ports", reply.get("devices")), list):
+            return None
+        ports = [pt for pt in reply.get("ports") or [] if isinstance(pt, dict)]
+        devices = []
+        for pt in ports:
+            where = pt.get("name") or (f"Port {pt['port']}" if "port" in pt else "")
+            for d in pt.get("devices") or []:
+                if isinstance(d, dict):
+                    devices.append(dict(d, _port=where))
+        devices += [d for d in reply.get("devices") or [] if isinstance(d, dict)]
+        warnings = [str(reply["warning"])] if reply.get("warning") else []
+        warnings += [str(d["warning"]) for d in devices if d.get("warning")]
+        return ports, devices, list(dict.fromkeys(warnings))
     usb_win = {"top": None}
 
     def show_usb_devices():
@@ -8585,18 +8603,19 @@ def run_gui(initial_zip: Optional[str] = None):
                        "receiver, cable or adapter in and watch for it here — if it never appears, the cable or port "
                        "isn't working.").grid(row=0, column=0, sticky="w")
         ttk.Label(frm, text="Ports").grid(row=1, column=0, sticky="w", pady=(10, 2))
-        ports_tv = ttk.Treeview(frm, columns=("port", "name", "otg"), show="headings", height=3, selectmode="none")
-        for c, t, w in (("port", "Port", 90), ("name", "Where", 380), ("otg", "OTG", 70)):
+        ports_tv = ttk.Treeview(frm, columns=("port", "otg", "count"), show="headings", height=3, selectmode="none")
+        for c, t, w in (("port", "Port", 160), ("otg", "OTG", 90), ("count", "Devices", 380)):
             ports_tv.heading(c, text=t)
-            ports_tv.column(c, width=w, anchor="w", stretch=c == "name")
+            ports_tv.column(c, width=w, anchor="w", stretch=c == "count")
         ports_tv.grid(row=2, column=0, sticky="ew")
         ttk.Label(frm, text="Devices").grid(row=3, column=0, sticky="w", pady=(10, 2))
-        dev_cols = (("name", "Device", 260), ("kind", "Kind", 150), ("usb", "USB ID", 90), ("where", "Port / id", 90),
+        dev_cols = (("name", "Device", 250), ("kind", "Kind", 150), ("usb", "USB ID", 90), ("where", "Port", 120),
                     ("hub", "Behind a hub", 100))
         devs_tv = ttk.Treeview(frm, columns=[c for c, _t, _w in dev_cols], show="headings", height=8, selectmode="browse")
         for c, t, w in dev_cols:
             devs_tv.heading(c, text=t)
             devs_tv.column(c, width=w, anchor="w", stretch=c == "name")
+        devs_tv.tag_configure("warn", foreground=P["warn"])
         devs_tv.grid(row=4, column=0, sticky="nsew")
         frm.rowconfigure(4, weight=1)
         warn_lbl = ttk.Label(frm, style="Warn.TLabel", wraplength=640, justify="left", text="")
@@ -8620,25 +8639,31 @@ def run_gui(initial_zip: Optional[str] = None):
             if status == 404:
                 status_lbl.configure(text=f"This firmware has no USB report (GET /usbports needs newer firmware). {stamp}")
                 return
-            if not isinstance(reply, dict) or reply.get("ok") is False or "devices" not in reply:
-                status_lbl.configure(text=f"No answer from the unit at {HOST} — is this computer on the GARW Wi-Fi? {stamp}")
+            report = usb_report(reply)
+            if report is None:
+                status_lbl.configure(text=(f"No answer from the unit at {HOST} — is this computer on the GARW Wi-Fi? {stamp}"
+                                           if status in (0, None) else
+                                           f"The unit's USB report wasn't readable (HTTP {status}). {stamp}"))
                 return
-            ports = reply.get("ports") or []
-            devices = reply.get("devices") or []
-            if (ports, devices, reply.get("warning")) != state_["last"]:
-                state_["last"] = (ports, devices, reply.get("warning"))
+            ports, devices, warnings = report
+            if (ports, devices) != state_["last"]:
+                state_["last"] = (ports, devices)
                 ports_tv.delete(*ports_tv.get_children())
                 for pt in ports:
                     otg = pt.get("otg")
-                    ports_tv.insert("", "end", values=(pt.get("port", ""), pt.get("name", ""),
-                                                       ("yes" if otg is True else "" if otg in (False, None) else str(otg))))
+                    own = [d for d in devices if d.get("_port") == (pt.get("name") or f"Port {pt.get('port')}")]
+                    ports_tv.insert("", "end", values=(
+                        pt.get("name") or f"Port {pt.get('port', '?')}",
+                        "yes" if otg is True else "" if otg in (False, None) else str(otg),
+                        ", ".join(str(d.get("name") or d.get("usbId") or "?") for d in own) or "—"))
                 devs_tv.delete(*devs_tv.get_children())
                 for d in devices:
                     kind = str(d.get("kind") or "other")
-                    devs_tv.insert("", "end", values=(d.get("name") or "(no name)", USB_KIND_LABELS.get(kind, kind),
-                                                      d.get("usbId", ""), d.get("port") or d.get("id", ""),
-                                                      "yes" if d.get("behindHub") else ""))
-                warn_lbl.configure(text=("⚠ " + str(reply["warning"])) if reply.get("warning") else "")
+                    where = " · ".join(str(x) for x in (d.get("_port"), d.get("id")) if x)
+                    devs_tv.insert("", "end", tags=("warn",) if d.get("warning") else (),
+                                   values=(d.get("name") or "(no name)", USB_KIND_LABELS.get(kind, kind),
+                                           d.get("usbId", ""), where, "yes" if d.get("behindHub") else ""))
+                warn_lbl.configure(text="\n".join("⚠ " + w for w in warnings))
             n = len(devices)
             status_lbl.configure(text=f"{n} device{'s' if n != 1 else ''} on the unit's USB ports · read {stamp}")
 
