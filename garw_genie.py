@@ -110,7 +110,7 @@ except Exception as _e:  # pragma: no cover — not just ImportError: a broken d
     PARAMIKO_ERROR = f"{type(_e).__name__}: {_e}"
 
 APP_NAME = "GARW Genie"
-APP_VERSION = "6.2.6"
+APP_VERSION = "6.2.7"
 
 TARGET_SSID = "GARW"
 WIFI_PASSWORD = "garwicxX"      # the unit's own hotspot; editable in the header
@@ -6569,11 +6569,13 @@ def run_gui(initial_zip: Optional[str] = None):
         install_repos(sel)
 
     def install_all_updates():
+        # only dashes already on the unit that have a newer version: a dash that isn't installed is
+        # installed on purpose (select it → Install selected), never as an "update"
         todo = [r for r in repos if r.cached_sha() and not r.error
-                and repo_status(r, installed).startswith(("Update", "Not installed"))]
+                and repo_status(r, installed).startswith("Update ")]
         if not todo:
-            log("Nothing to install — every downloaded repo is already up to date on the unit "
-                "(run 'Refresh repos' while online first).")
+            log("Nothing to update — every installed dash is already up to date on the unit "
+                "(run 'Refresh repos' while online first). Dashes that aren't installed yet: select them → Install selected.")
             return
         install_repos(todo, ask=False)
 
@@ -6633,7 +6635,10 @@ def run_gui(initial_zip: Optional[str] = None):
             repo_menu.grab_release()
     repo_tree.bind("<Button-3>", repo_context)          # Windows / Linux
     repo_tree.bind("<Button-2>", repo_context)          # macOS Tk reports right-click as button 2
-    repo_tree.bind("<Control-Button-1>", repo_context)  # macOS ctrl-click
+    if sys.platform == "darwin":
+        # macOS: ctrl-click is a right-click. Elsewhere Ctrl+click must stay the Treeview's own
+        # "add to the selection" (it used to open this menu on Linux / Windows too).
+        repo_tree.bind("<Control-Button-1>", repo_context)
 
     finish_page(page_repo, tab_repo, collapse=(repo_preview,))
     tab_repo = page_repo
