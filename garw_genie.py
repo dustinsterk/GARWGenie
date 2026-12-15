@@ -110,7 +110,7 @@ except Exception as _e:  # pragma: no cover — not just ImportError: a broken d
     PARAMIKO_ERROR = f"{type(_e).__name__}: {_e}"
 
 APP_NAME = "GARW Genie"
-APP_VERSION = "6.2.7"
+APP_VERSION = "6.2.8"
 
 TARGET_SSID = "GARW"
 WIFI_PASSWORD = "garwicxX"      # the unit's own hotspot; editable in the header
@@ -4176,7 +4176,7 @@ def probe_web_controller(host: str, timeout: float = 3) -> Optional[str]:
 WEB_CONTROLLER_NO_VIEWER = 3       # exit code: no web view on this computer, the parent opens the browser
 
 
-def run_web_controller(url: str) -> int:
+def run_web_controller(url: str, title: Optional[str] = None) -> int:
     """The unit's web controller in its own window (a second process, like the Lap Analysis window).
     Uses the system's own web view through pywebview (WebKit on macOS, Edge WebView2 on Windows, GTK/Qt on
     Linux), else Qt WebEngine when installed. Exits WEB_CONTROLLER_NO_VIEWER when neither works."""
@@ -4190,7 +4190,7 @@ def run_web_controller(url: str) -> int:
             sys.stderr = fh
     except OSError:
         pass
-    title = f"GARW Controller — {urllib.parse.urlsplit(url).hostname or url}"
+    title = title or f"GARW Controller — {urllib.parse.urlsplit(url).hostname or url}"
     w, h = WEB_CONTROLLER_SIZE
     print(f"{datetime.now():%Y-%m-%d %H:%M:%S}  web controller {url}", flush=True)
     try:
@@ -5876,7 +5876,9 @@ def run_gui(initial_zip: Optional[str] = None):
         start(worker)
 
     def do_install_zip():
-        path = filedialog.askopenfilename(title="Select dash .zip", filetypes=[("Zip files", "*.zip"), ("All files", "*.*")], parent=root)
+        path = filedialog.askopenfilename(title="Select a dash .zip or an encrypted add-on .enc",
+                                          filetypes=[("Dash .zip or add-on .enc", "*.zip *.enc"), ("Zip files", "*.zip"),
+                                                     ("Encrypted add-ons", "*.enc"), ("All files", "*.*")], parent=root)
         if path:
             install_zip(path)
 
@@ -6661,7 +6663,7 @@ def run_gui(initial_zip: Optional[str] = None):
     drow.grid(row=2, column=0, columnspan=7, sticky="ew", pady=(8, 0))
     refresh_btn = ttk.Button(drow, text="Refresh")
     refresh_btn.pack(side="left")
-    install_zip_btn = ttk.Button(drow, text="Install from .zip…", style="Accent.TButton")
+    install_zip_btn = ttk.Button(drow, text="Install from .zip/.enc…", style="Accent.TButton")
     install_zip_btn.pack(side="left", padx=(18, 0))
     dl_sel_btn = ttk.Button(drow, text="Download selected…")
     dl_sel_btn.pack(side="left", padx=(18, 0))
@@ -6677,10 +6679,8 @@ def run_gui(initial_zip: Optional[str] = None):
     dev_status.pack(side="left")
     active_lbl = ttk.Label(tab_dev, style="Muted.TLabel", text="Active screens: (not read)", wraplength=860, justify="left")
     active_lbl.grid(row=4, column=0, columnspan=7, sticky="w", pady=(2, 0))
-    reboot_btn = ttk.Button(drow2, text="Reboot device", style="Danger.TButton")
-    reboot_btn.pack(side="right")
     restart_btn = ttk.Button(drow2, text="Restart GARW Binary")
-    restart_btn.pack(side="right", padx=(0, 6))
+    restart_btn.pack(side="right")
     tab_dev.rowconfigure(0, weight=1)
     tab_dev.columnconfigure(5, weight=1)
     dev_preview, set_dev_preview = preview_panel(tab_dev, "Select a dash to see its preview")
@@ -6914,7 +6914,7 @@ def run_gui(initial_zip: Optional[str] = None):
             # prove the result is something 'Install from .zip' will accept
             try:
                 pkgs = validate_zip(dest)
-                verdict = f"Verified: {len(pkgs)} dash(es) ready to put back with 'Install from .zip…'."
+                verdict = f"Verified: {len(pkgs)} dash(es) ready to put back with 'Install from .zip/.enc…'."
             except ValidationError as e:
                 verdict = f"WARNING: the zip was saved but the install check reports: {str(e).splitlines()[0]}"
             log(f"Saved {n_dash} dash(es), {n_files} file(s) → {dest}")
@@ -6964,7 +6964,6 @@ def run_gui(initial_zip: Optional[str] = None):
     dl_sel_btn.configure(command=lambda: do_download_dashes(False))
     dl_all_btn.configure(command=lambda: do_download_dashes(True))
     delete_btn.configure(command=do_delete)
-    reboot_btn.configure(command=do_reboot)
     restart_btn.configure(command=do_restart_app)
 
     finish_page(page_dev, tab_dev, collapse=(dev_preview,))
@@ -7977,6 +7976,10 @@ def run_gui(initial_zip: Optional[str] = None):
     sys_btn.pack(side="left")
     ssh_btn = ttk.Button(sys_btns, text="Open SSH")
     ssh_btn.pack(side="left", padx=(8, 0))
+    usb_btn = ttk.Button(sys_btns, text="USB devices…")
+    usb_btn.pack(side="left", padx=(8, 0))
+    reboot_btn = ttk.Button(sys_btns, text="Reboot device", style="Danger.TButton")
+    reboot_btn.pack(side="left", padx=(18, 0))
 
     fw_box = ttk.Frame(tab_fw, padding=(16, 0, 0, 0))
     fw_box.grid(row=0, column=1, rowspan=3, sticky="nsew")
@@ -8150,6 +8153,8 @@ def run_gui(initial_zip: Optional[str] = None):
 
     sys_btn.configure(command=do_sysinfo)
     ssh_btn.configure(command=do_open_ssh)
+    reboot_btn.configure(command=do_reboot)
+    usb_btn.configure(command=lambda: show_usb_devices())
     fw_entry.bind("<Return>", lambda e: inspect_firmware(fw_var.get().strip().strip('"')))
     fw_entry.bind("<FocusOut>", lambda e: inspect_firmware(fw_var.get().strip().strip('"')))
 
@@ -8518,6 +8523,143 @@ def run_gui(initial_zip: Optional[str] = None):
                     break
         root.after(100, ctl_tick)
     ctl_tick()
+
+    # ---------- a web page of the unit in its own window (same viewer as the web controller) ----------
+    web_windows: Dict[str, subprocess.Popen] = {}
+
+    def open_web_window(url: str, title: str):
+        p = web_windows.get(url)
+        if p is not None and p.poll() is None:
+            log(f"{title}: the window is already open.")
+            return
+        cmd = [sys.executable] + ([] if getattr(sys, "frozen", False) else [os.path.abspath(__file__)]) \
+            + ["--web-controller", url, title]
+        env = dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1")
+        extra = {}
+        if platform.system() == "Windows":
+            si = subprocess.STARTUPINFO()
+            si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            si.wShowWindow = 1
+            extra["startupinfo"] = si
+
+        def browser():
+            import webbrowser
+            webbrowser.open(url)
+            log(f"{title}: opened {url} in the browser.")
+        try:
+            p = subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, **extra)
+        except Exception as e:                       # noqa: BLE001
+            log(f"{title}: couldn't open a window ({e}) — using the browser.")
+            browser()
+            return
+        web_windows[url] = p
+
+        def watch():
+            if p.wait() == WEB_CONTROLLER_NO_VIEWER:
+                ui(browser)
+        threading.Thread(target=watch, daemon=True).start()
+
+    # ---------- USB devices on the unit (GET /usbports, newer firmware) ----------
+    USB_KIND_LABELS = {"tpms": "Tire receiver (TPMS)", "serial": "Serial adapter", "wifi": "Wi-Fi adapter",
+                       "hub": "USB hub", "camera": "Camera", "other": "Other"}
+    usb_win = {"top": None}
+
+    def show_usb_devices():
+        """What the unit sees on its USB ports, refreshed every 2 s while the window is open — plug a cable,
+        receiver or adapter in and watch it appear. A device that never shows up isn't enumerating."""
+        if usb_win["top"] is not None and usb_win["top"].winfo_exists():
+            usb_win["top"].deiconify()
+            usb_win["top"].lift()
+            return
+        top = tk.Toplevel(root)
+        usb_win["top"] = top
+        top.title(f"{APP_NAME} — USB devices on the unit")
+        top.configure(bg=P["panel"])
+        top.transient(root)
+        frm = ttk.Frame(top, padding=14)
+        frm.pack(fill="both", expand=True)
+        frm.columnconfigure(0, weight=1)
+        ttk.Label(frm, style="Muted.TLabel", wraplength=640, justify="left",
+                  text=f"What the unit sees on its USB ports (http://{HOST}/usbports), refreshed every 2 s. Plug a "
+                       "receiver, cable or adapter in and watch for it here — if it never appears, the cable or port "
+                       "isn't working.").grid(row=0, column=0, sticky="w")
+        ttk.Label(frm, text="Ports").grid(row=1, column=0, sticky="w", pady=(10, 2))
+        ports_tv = ttk.Treeview(frm, columns=("port", "name", "otg"), show="headings", height=3, selectmode="none")
+        for c, t, w in (("port", "Port", 90), ("name", "Where", 380), ("otg", "OTG", 70)):
+            ports_tv.heading(c, text=t)
+            ports_tv.column(c, width=w, anchor="w", stretch=c == "name")
+        ports_tv.grid(row=2, column=0, sticky="ew")
+        ttk.Label(frm, text="Devices").grid(row=3, column=0, sticky="w", pady=(10, 2))
+        dev_cols = (("name", "Device", 260), ("kind", "Kind", 150), ("usb", "USB ID", 90), ("where", "Port / id", 90),
+                    ("hub", "Behind a hub", 100))
+        devs_tv = ttk.Treeview(frm, columns=[c for c, _t, _w in dev_cols], show="headings", height=8, selectmode="browse")
+        for c, t, w in dev_cols:
+            devs_tv.heading(c, text=t)
+            devs_tv.column(c, width=w, anchor="w", stretch=c == "name")
+        devs_tv.grid(row=4, column=0, sticky="nsew")
+        frm.rowconfigure(4, weight=1)
+        warn_lbl = ttk.Label(frm, style="Warn.TLabel", wraplength=640, justify="left", text="")
+        warn_lbl.grid(row=5, column=0, sticky="w", pady=(8, 0))
+        status_lbl = ttk.Label(frm, style="Muted.TLabel", text="Reading …")
+        status_lbl.grid(row=6, column=0, sticky="w", pady=(6, 0))
+        btns = ttk.Frame(frm)
+        btns.grid(row=7, column=0, sticky="ew", pady=(10, 0))
+        live = tk.BooleanVar(value=True)
+        ttk.Checkbutton(btns, text="Refresh every 2 s", variable=live).pack(side="left")
+        ttk.Button(btns, text="Close", command=top.destroy).pack(side="right")
+        ttk.Button(btns, text="Open in web view",
+                   command=lambda: open_web_window(f"http://{HOST}/usbports", "GARW USB devices")).pack(side="right", padx=(0, 6))
+        ttk.Button(btns, text="Refresh now", command=lambda: poll(force=True)).pack(side="right", padx=(0, 6))
+        state_ = {"busy": False, "last": None}
+
+        def show(reply, status):
+            if not top.winfo_exists():
+                return
+            stamp = datetime.now().strftime("%H:%M:%S")
+            if status == 404:
+                status_lbl.configure(text=f"This firmware has no USB report (GET /usbports needs newer firmware). {stamp}")
+                return
+            if not isinstance(reply, dict) or reply.get("ok") is False or "devices" not in reply:
+                status_lbl.configure(text=f"No answer from the unit at {HOST} — is this computer on the GARW Wi-Fi? {stamp}")
+                return
+            ports = reply.get("ports") or []
+            devices = reply.get("devices") or []
+            if (ports, devices, reply.get("warning")) != state_["last"]:
+                state_["last"] = (ports, devices, reply.get("warning"))
+                ports_tv.delete(*ports_tv.get_children())
+                for pt in ports:
+                    otg = pt.get("otg")
+                    ports_tv.insert("", "end", values=(pt.get("port", ""), pt.get("name", ""),
+                                                       ("yes" if otg is True else "" if otg in (False, None) else str(otg))))
+                devs_tv.delete(*devs_tv.get_children())
+                for d in devices:
+                    kind = str(d.get("kind") or "other")
+                    devs_tv.insert("", "end", values=(d.get("name") or "(no name)", USB_KIND_LABELS.get(kind, kind),
+                                                      d.get("usbId", ""), d.get("port") or d.get("id", ""),
+                                                      "yes" if d.get("behindHub") else ""))
+                warn_lbl.configure(text=("⚠ " + str(reply["warning"])) if reply.get("warning") else "")
+            n = len(devices)
+            status_lbl.configure(text=f"{n} device{'s' if n != 1 else ''} on the unit's USB ports · read {stamp}")
+
+        def poll(force=False):
+            if not top.winfo_exists():
+                return
+            if not state_["busy"] and (force or live.get() or state_["last"] is None):
+                state_["busy"] = True
+
+                def work():
+                    status, data = vehicle_request(HOST, "GET", "/usbports", timeout=4)
+                    try:
+                        reply = json.loads(data.decode("utf-8", errors="replace")) if status == 200 else None
+                    except ValueError:
+                        reply = None
+                    state_["busy"] = False
+                    ui(show, reply, status)
+                threading.Thread(target=work, daemon=True).start()
+            if not force:
+                top.after(2000, poll)
+        poll()
 
     # ---------- Tab: Lap Timer (GPS MAC + track database editor) ----------
     page_lap, tab_lap = tab_lap, scroll_page(tab_lap)
@@ -11881,7 +12023,9 @@ def main(argv=None):
         return self_check(rest[0] if rest and not rest[0].startswith("-") else None)
     if "--web-controller" in a:                     # second process started by the Controller tab
         rest = a[a.index("--web-controller") + 1:]
-        return run_web_controller(rest[0] if rest and not rest[0].startswith("-") else web_controller_url(HOST))
+        url = rest[0] if rest and not rest[0].startswith("-") else web_controller_url(HOST)
+        title = rest[1] if len(rest) > 1 and not rest[1].startswith("-") else None
+        return run_web_controller(url, title)
     if "--lap-analysis" in a:                       # second process started by the Lap Analysis tab
         rest = a[a.index("--lap-analysis") + 1:]
         return run_lap_analysis(rest[0] if rest and not rest[0].startswith("-") else None)
