@@ -110,7 +110,7 @@ except Exception as _e:  # pragma: no cover — not just ImportError: a broken d
     PARAMIKO_ERROR = f"{type(_e).__name__}: {_e}"
 
 APP_NAME = "GARW Genie"
-APP_VERSION = "6.2.8"
+APP_VERSION = "6.2.9"
 
 TARGET_SSID = "GARW"
 WIFI_PASSWORD = "garwicxX"      # the unit's own hotspot; editable in the header
@@ -10523,10 +10523,49 @@ def run_gui(initial_zip: Optional[str] = None):
     veh_form_title = web_label(veh_title_bar, "", WEB_BOLD, "muted", "bg")
     veh_form_title.pack(side="left", padx=2)
     veh_back_btn = WebButton(veh_title_bar, "BACK", lambda: veh_back_to_channel(), font=WEB_SMALL, tall=0.8)
-    veh_form = tk.Frame(veh_right, bg=WEB["bg"])
-    veh_form.pack(fill="x")
     veh_form_note = web_label(veh_right, "", WEB_FONT, "accent", "bg")
-    veh_form_note.pack(fill="x", padx=2, pady=(4, 0))
+    veh_form_note.pack(side="bottom", fill="x", padx=2, pady=(4, 0))
+    # the chosen line's fields scroll on their own (a scrollbar appears only when they don't all fit),
+    # like the list of lines on the left
+    veh_form_area = tk.Frame(veh_right, bg=WEB["bg"])
+    veh_form_area.pack(fill="both", expand=True)
+    veh_form_canvas = tk.Canvas(veh_form_area, bg=WEB["bg"], highlightthickness=0, bd=0, height=1)
+    veh_form_bar = ttk.Scrollbar(veh_form_area, orient="vertical", command=veh_form_canvas.yview)
+    veh_form_canvas.configure(yscrollcommand=veh_form_bar.set)
+    veh_form_canvas.pack(side="left", fill="both", expand=True)
+    veh_form = tk.Frame(veh_form_canvas, bg=WEB["bg"])
+    veh_form_window = veh_form_canvas.create_window((0, 0), window=veh_form, anchor="nw")
+
+    def veh_form_wheel(event):
+        if veh_form.winfo_reqheight() > veh_form_canvas.winfo_height():
+            up = getattr(event, "delta", 0) > 0 or getattr(event, "num", 0) == 4
+            veh_form_canvas.yview_scroll(-2 if up else 2, "units")
+        return "break"
+
+    def veh_form_bind_wheel(widget):
+        if not getattr(widget, "_veh_wheel", False):
+            widget._veh_wheel = True
+            for wheel_event in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+                widget.bind(wheel_event, veh_form_wheel, add="+")
+        for child in widget.winfo_children():
+            veh_form_bind_wheel(child)
+
+    def veh_form_layout(_e=None):
+        width, height = veh_form_canvas.winfo_width(), veh_form_canvas.winfo_height()
+        veh_form_canvas.itemconfigure(veh_form_window, width=width)
+        content = veh_form.winfo_reqheight()
+        veh_form_canvas.configure(scrollregion=(0, 0, width, max(content, height)))
+        if content > height + 1:
+            if not veh_form_bar.winfo_ismapped():
+                veh_form_bar.pack(side="right", fill="y", padx=(4, 0), before=veh_form_canvas)
+        else:
+            if veh_form_bar.winfo_ismapped():
+                veh_form_bar.pack_forget()
+            veh_form_canvas.yview_moveto(0)
+        veh_form_bind_wheel(veh_form)
+    veh_form.bind("<Configure>", veh_form_layout)
+    veh_form_canvas.bind("<Configure>", veh_form_layout)
+    veh_form_bind_wheel(veh_form_canvas)
 
     # ---------- the car card and the change count ----------
     veh_name, veh_can1, veh_can2, veh_s1 = tk.StringVar(), tk.StringVar(), tk.StringVar(), tk.StringVar(value="off")
@@ -10672,6 +10711,7 @@ def run_gui(initial_zip: Optional[str] = None):
         for widget in veh_form.winfo_children():
             widget.destroy()
         veh["form"], veh["fields"], veh["edit_curve_button"] = form, {}, None
+        veh_form_canvas.yview_moveto(0)
         veh_form_note.configure(text="")
         veh_back_btn.pack_forget()
         for name, button in veh_tabs.items():
