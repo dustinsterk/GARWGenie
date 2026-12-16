@@ -2776,12 +2776,15 @@ class IC7Device:
         if not self._remote_exists(_lt.LAPTIMER_FILE):
             raise RuntimeError(
                 f"The LapTimer dash isn't installed on this device ({_lt.LAPTIMER_FILE} not found).\n\n"
-                "Install the LapTimer add-on first.")
+                "Install it first: Device Dashes → Install from .zip/.enc… → pick LapTimer.enc. Then make it an "
+                "active screen (Active screens…), open it on the GARW once so it creates its data folder, and "
+                "come back here.")
         if need_data_dir and not self._remote_exists(_lt.LAPTIMER_DATA_DIR):
             raise RuntimeError(
                 f"The lap timer's data folder {_lt.LAPTIMER_DATA_DIR} isn't on the device yet.\n\n"
-                "The LapTimer dash creates it the first time it runs — open the LapTimer screen on the GARW once, "
-                "then try again. (GARW Genie never creates it itself.)")
+                "The LapTimer dash creates it the first time it runs — open the LapTimer screen on the GARW once "
+                "(make it an active screen under Device Dashes → Active screens… if it isn't), then try again. "
+                "(GARW Genie never creates it itself.)")
 
     def read_text_file(self, remote: str, max_bytes: int = 4 * 1024 * 1024) -> Optional[bytes]:
         sftp = self.client.open_sftp()
@@ -9034,14 +9037,46 @@ def run_gui(initial_zip: Optional[str] = None):
         """Called on every device refresh: is the LapTimer add-on installed?"""
         present = dev._remote_exists(_lt.LAPTIMER_FILE)
         data_dir = present and dev._remote_exists(_lt.LAPTIMER_DATA_DIR)
-        lap["present"] = present
+        lap["present"], lap["data_dir"] = present, data_dir
         txt = ((f"LapTimer dash on device: ✓ installed ({_lt.LAPTIMER_FILE}); data folder {_lt.LAPTIMER_DATA_DIR} "
-                + ("✓ present" if data_dir else "✗ missing — open the LapTimer screen on the GARW once to create it")) if present else
-               f"LapTimer dash on device: ✗ not installed — {_lt.LAPTIMER_FILE} is missing. The GPS and track buttons "
-               "that touch the device will refuse until the LapTimer add-on is installed. Local track editing still works.")
+                + ("✓ present" if data_dir else "✗ missing — open the LapTimer screen on the GARW once to create it "
+                   "(Device Dashes → Active screens… if it isn't on the dash)")) if present else
+               f"LapTimer dash on device: ✗ not installed — {_lt.LAPTIMER_FILE} is missing. Install it first: Device "
+               "Dashes → Install from .zip/.enc… → LapTimer.enc, then open the LapTimer screen on the GARW once. Until "
+               "then the GPS and track buttons that touch the device will refuse. Local track editing still works.")
         ui(lap_presence.configure, {"text": txt, "style": "Ok.TLabel" if (present and data_dir) else "Warn.TLabel"})
         if present and data_dir:
             lap_read_device(dev)
+
+    def lap_ready(what: str) -> bool:
+        """Before a GPS or track action on the device: when the last check found the LapTimer missing (or not
+        yet run), say so in a box straight away — with the steps — instead of failing after connecting.
+        Unknown (not checked yet) carries on; the action's own check on the device still applies."""
+        if lap.get("present") is False:
+            if messagebox.askyesno(
+                    "LapTimer isn't installed",
+                    f"The LapTimer dash isn't on this GARW, so {what} has nowhere to go yet.\n\n"
+                    "To set it up:\n"
+                    "  1. Install LapTimer.enc (Device Dashes → Install from .zip/.enc…).\n"
+                    "  2. Make it an active screen (Device Dashes → Active screens…).\n"
+                    "  3. Open the LapTimer screen on the GARW once — that creates its data folder.\n"
+                    "  4. Come back here and try again.\n\n"
+                    "Install LapTimer.enc now?", parent=root):
+                path = filedialog.askopenfilename(title="Select LapTimer.enc", parent=root,
+                                                  filetypes=[("Encrypted add-ons", "*.enc"), ("All files", "*.*")])
+                if path:
+                    install_zip(path)            # takes .enc too
+            return False
+        if lap.get("present") and lap.get("data_dir") is False:
+            messagebox.showinfo(
+                "Open the LapTimer once",
+                f"The LapTimer dash is installed but hasn't run yet, so its data folder ({_lt.LAPTIMER_DATA_DIR}) "
+                f"doesn't exist and {what} has nowhere to go.\n\n"
+                "Open the LapTimer screen on the GARW once (make it an active screen under Device Dashes → "
+                "Active screens… if it isn't on the dash), then press Refresh on Device Dashes and try again.\n\n"
+                "(GARW Genie never creates that folder itself.)", parent=root)
+            return False
+        return True
 
     def lap_read_device(dev: IC7Device):
         """Read the GPS MAC and UserTracks.txt from the unit (read only — nothing is created here) and show
@@ -9130,6 +9165,9 @@ def run_gui(initial_zip: Optional[str] = None):
         return None
 
     def do_mac_read():
+        if not lap_ready("the GPS setting"):
+            return
+
         def worker():
             if not gui_preflight():
                 raise RuntimeError(f"GARW device not reachable at {HOST}.")
@@ -9187,6 +9225,8 @@ def run_gui(initial_zip: Optional[str] = None):
                                            "up to 32 characters — e.g. racebox or generic.", parent=root)
             return
         gps_type_var.set(gtype)
+        if not lap_ready("the GPS setting"):
+            return
 
         def worker():
             if not gui_preflight():
@@ -9707,6 +9747,9 @@ def run_gui(initial_zip: Optional[str] = None):
             log(f"Saved a copy of UserTracks.txt → {dest}")
 
     def do_trk_download():
+        if not lap_ready("UserTracks.txt"):
+            return
+
         def worker():
             if not gui_preflight():
                 raise RuntimeError(f"GARW device not reachable at {HOST}.")
@@ -9735,6 +9778,8 @@ def run_gui(initial_zip: Optional[str] = None):
     def do_trk_upload():
         db = lap["db"]
         if db is None:
+            return
+        if not lap_ready("UserTracks.txt"):
             return
         bad = [(t.name, p) for t in db.tracks for p in t.problems()]
         if bad:
