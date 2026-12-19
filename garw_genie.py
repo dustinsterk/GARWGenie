@@ -110,7 +110,7 @@ except Exception as _e:  # pragma: no cover — not just ImportError: a broken d
     PARAMIKO_ERROR = f"{type(_e).__name__}: {_e}"
 
 APP_NAME = "GARW Genie"
-APP_VERSION = "6.3.0"
+APP_VERSION = "6.3.1"
 
 TARGET_SSID = "GARW"
 WIFI_PASSWORD = "garwicxX"      # the unit's own hotspot; editable in the header
@@ -2329,9 +2329,22 @@ def usb_prepare(disk: UsbDisk, log, progress=None) -> str:
         script = Path(tempfile.gettempdir()) / "garw_genie_usb.ps1"
         script.write_text(f"""$ErrorActionPreference = 'Stop'
 try {{
-  Get-Disk -Number {num} | Out-Null
-  Clear-Disk -Number {num} -RemoveData -RemoveOEM -Confirm:$false
-  Initialize-Disk -Number {num} -PartitionStyle MBR
+  # Each step only when it's needed: Initialize-Disk refuses a disk that already has a partition style
+  # ("The disk has already been initialized") and Clear-Disk refuses a blank (RAW) one. Many USB sticks
+  # keep their MBR after Clear-Disk, so the style is checked again afterwards rather than assumed.
+  $d = Get-Disk -Number {num}
+  if ($d.IsOffline) {{ Set-Disk -Number {num} -IsOffline $false }}
+  if ($d.IsReadOnly) {{ Set-Disk -Number {num} -IsReadOnly $false }}
+  if ($d.PartitionStyle -ne 'RAW') {{
+    Clear-Disk -Number {num} -RemoveData -RemoveOEM -Confirm:$false
+  }}
+  Get-Partition -DiskNumber {num} -ErrorAction SilentlyContinue | Remove-Partition -Confirm:$false -ErrorAction SilentlyContinue
+  $d = Get-Disk -Number {num}
+  if ($d.PartitionStyle -eq 'RAW') {{
+    Initialize-Disk -Number {num} -PartitionStyle MBR
+  }} elseif ($d.PartitionStyle -ne 'MBR') {{
+    Set-Disk -Number {num} -PartitionStyle MBR
+  }}
   $p = New-Partition -DiskNumber {num} {size_clause} -IsActive -AssignDriveLetter
   Format-Volume -Partition $p -FileSystem FAT32 -NewFileSystemLabel {USB_LABEL} -Confirm:$false | Out-Null
   Start-Sleep -Seconds 2
