@@ -146,6 +146,40 @@ def speed_colours(kmh: np.ndarray) -> np.ndarray:
     return out
 
 
+if _BINDINGS:
+    class _LoggingGLView(gl.GLViewWidget):
+        """GLViewWidget that says in the log which GL driver it got and logs (once) any error while drawing.
+        Without this, a 3D view that stays empty on some machine leaves nothing to go on."""
+
+        _painted = False
+        _failed = False
+
+        def initializeGL(self):                          # noqa: N802
+            super().initializeGL()
+            try:
+                info = [(GL.glGetString(k) or b"?").decode("latin-1", "replace")
+                        for k in (GL.GL_VENDOR, GL.GL_RENDERER, GL.GL_VERSION)]
+                fmt = self.format()
+                prof = "core" if fmt.profile() == QtGui.QSurfaceFormat.OpenGLContextProfile.CoreProfile else "compat"
+                print(f"[3d] OpenGL: {info[0]} · {info[1]} · {info[2]} "
+                      f"(context {fmt.majorVersion()}.{fmt.minorVersion()} {prof})", flush=True)
+            except Exception as e:                       # noqa: BLE001
+                print(f"[3d] OpenGL: couldn't read the driver info ({e!r})", flush=True)
+
+        def paintGL(self, *a, **k):                      # noqa: N802
+            try:
+                super().paintGL(*a, **k)
+            except Exception:                            # noqa: BLE001
+                if not self._failed:
+                    self._failed = True
+                    import traceback
+                    print("[3d] drawing failed:\n" + traceback.format_exc(), flush=True)
+                raise
+            if not self._painted:
+                self._painted = True
+                print(f"[3d] first frame drawn ({len(self.items)} items, {self.width()}x{self.height()})", flush=True)
+
+
 class View3D(QtWidgets.QWidget):
     """Bird's-eye chase camera following the playhead."""
 
@@ -186,7 +220,7 @@ class View3D(QtWidgets.QWidget):
         self._gl = gl_context_available()
 
         if self._gl:
-            self.view = gl.GLViewWidget()
+            self.view = _LoggingGLView()
             self.view.setMinimumHeight(80)
             self.view.setBackgroundColor(QtGui.QColor("#0e1013"))
             self.view.installEventFilter(self)
@@ -273,6 +307,10 @@ class View3D(QtWidgets.QWidget):
         if self.view is not None and not getattr(self, "_view_attached", True):
             self._view_attached = True
             self.layout().insertWidget(0, self.view, 1)
+            # a GL widget added to a window that is already showing can stay blank until something makes it
+            # repaint (seen on Windows): ask for a frame once it has its size
+            QtCore.QTimer.singleShot(0, self.view.update)
+            QtCore.QTimer.singleShot(300, self.view.update)
         super().showEvent(ev)
 
     def eventFilter(self, obj, event):                    # noqa: N802

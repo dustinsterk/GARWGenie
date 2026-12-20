@@ -200,6 +200,20 @@ def bearing(a: LatLng, b: LatLng) -> int:
     return int(round(math.degrees(math.atan2(x, y)))) % 360
 
 
+# The lap timing engine needs its timing points (start/finish, splits, finish) well apart: closer than this and
+# one crossing can fire two of them, which messes up the sector and lap times. The on-dash track creator
+# refuses a point this close to another one; the editor and the checks here use the same limit.
+MIN_POINT_SPACING_M = 50
+
+
+def metres(a: LatLng, b: LatLng) -> float:
+    """Great-circle distance in metres."""
+    la1, la2 = math.radians(a[0]), math.radians(b[0])
+    h = (math.sin((la2 - la1) / 2) ** 2
+         + math.cos(la1) * math.cos(la2) * math.sin(math.radians(b[1] - a[1]) / 2) ** 2)
+    return 2 * 6371008.8 * math.asin(min(1.0, math.sqrt(h)))
+
+
 def parse_pt(s: str) -> Optional[LatLng]:
     s = (s or "").strip()
     if not s:
@@ -284,7 +298,24 @@ class Track:
             out.append("pit entry and pit exit go together")
         if self.start_hdg is not None and not (0 <= self.start_hdg < 360):
             out.append("start direction must be 0–359°")
+        points = self.timing_points()
+        for i, (name_a, a) in enumerate(points):
+            for name_b, b in points[i + 1:]:
+                d = metres(a, b)
+                if d < MIN_POINT_SPACING_M:
+                    out.append(f"{name_a} and {name_b} are only {d:.0f} m apart — timing points need at least "
+                               f"{MIN_POINT_SPACING_M} m between them")
         return out
+
+    def timing_points(self) -> List[Tuple[str, LatLng]]:
+        """The points the lap timer times against, in driving order: start (/finish), the splits, the finish."""
+        pts: List[Tuple[str, LatLng]] = []
+        if self.sf:
+            pts.append(("start" if self.finish else "start/finish", self.sf))
+        pts += [(f"split S{i}", p) for i, p in enumerate(self.sectors, 1) if p]
+        if self.finish:
+            pts.append(("finish", self.finish))
+        return pts
 
     def to_json(self) -> dict:
         return {"name": self.name, "region": self.region, "cc": self.cc, "country": self.country,
@@ -564,6 +595,11 @@ EDITOR_HTML = r"""<!doctype html>
 <div class="hint" id="kind" style="margin:0 0 6px 8px">Circuit — laps time start/finish to start/finish.</div></div>
 <div class="hint" id="hdghint"></div>
 <ul id="list"></ul>
+<div class="hint" id="orderhint">Splits are numbered in the order you add them: add them in the order you drive (↑ moves one up).
+Timing points — start/finish, splits, finish — need at least 50 m between them.</div>
+<div class="row" style="margin-top:6px"><button id="loadlap">Check against a recorded lap…</button><button id="sortsplits" style="display:none">Sort splits into driving order</button></div>
+<input type="file" id="lapfile" accept=".csv,.vbo,.fit,.gpx,.txt,.nmea" style="display:none">
+<div class="hint" id="lapcheck"></div>
 <label>Jump to… (paste a Google Maps link, or lat, lng)</label>
 <div class="row"><input id="jump" placeholder="https://www.google.com/maps/@…  or  51.0, -1.0"><button id="go" style="flex:0 0 auto">Go</button></div>
 <div class="row" style="margin-top:8px"><button id="gmaps">Open this view in Google Maps</button><button id="fit">Fit track</button></div>
@@ -587,6 +623,8 @@ function destPoint(a, brgDeg, metres){ const R = 6371000, r = Math.PI/180, d = m
   const lo2 = lo1 + Math.atan2(Math.sin(b)*Math.sin(d)*Math.cos(la1), Math.cos(d) - Math.sin(la1)*Math.sin(la2));
   return L.latLng(la2/r, lo2/r); }
 let tool = null, track = null, markers = {sectors: []}, dirty = false, lapLine = null;
+const MIN_GAP = 50;            // metres between timing points (the dash's own track creator uses the same)
+let lapPath = null, lapCum = null, lapLayer = null, lapInfo = null;   // a recorded lap, to check the splits against
 const map = L.map("map", {zoomControl:true}).setView([20, 0], 2);
 const esri = L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}", {maxZoom: 20, attribution: "Tiles © Esri — Source: Esri, Maxar, Earthstar Geographics, and the GIS User Community"}).addTo(map);
 const osm = L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {maxZoom: 19, attribution: "© OpenStreetMap contributors"});
@@ -602,8 +640,11 @@ function mk(kind, latlng, n){
   m.kind = kind; m.n = n;
   m.bindTooltip(kind==="sector" ? `S${n}` : NAMES[kind], {permanent: true, direction: "top", className: "lbl", offset: [0, -8]});
   // circleMarker isn't draggable: emulate with mousedown/move
-  m.on("mousedown", e => { map.dragging.disable(); const mv = ev => { m.setLatLng(ev.latlng); }; map.on("mousemove", mv);
-     map.once("mouseup", () => { map.off("mousemove", mv); map.dragging.enable(); markDirty(true); render(); }); });
+  m.on("mousedown", e => { map.dragging.disable(); const from = m.getLatLng(); const mv = ev => { m.setLatLng(ev.latlng); }; map.on("mousemove", mv);
+     map.once("mouseup", () => { map.off("mousemove", mv); map.dragging.enable();
+       const hit = isTiming(m) && tooClose(m.getLatLng(), m);
+       if (hit) { m.setLatLng(from); refuseClose(hit); render(); return; }
+       if (!from.equals(m.getLatLng())) markDirty(true); render(); }); });
   m.on("contextmenu", () => { removeMarker(m); });
   return m;
 }
@@ -615,12 +656,70 @@ function removeMarker(m){
 function setPoint(kind, latlng){
   if (kind === "hdg"){ if (!markers.sf) { status("Place the start first, then click a point the car heads towards", "err"); return; }
     document.getElementById("hdg").value = bearing(markers.sf.getLatLng(), latlng); markDirty(true); render(); return; }
-  if (kind === "sector"){ if (markers.sectors.length >= 7) { status("Maximum 7 sectors", "err"); return; } markers.sectors.push(mk("sector", latlng, markers.sectors.length+1)); }
+  if (["sector", "sf", "finish"].includes(kind)) { const hit = tooClose(latlng, kind === "sector" ? null : markers[kind]); if (hit) { refuseClose(hit); return; } }
+  if (kind === "sector"){ if (markers.sectors.length >= 7) { status("Maximum 7 sectors", "err"); return; }
+    const m = mk("sector", latlng, markers.sectors.length+1);
+    if (lapPath && markers.sf) {   // with a recorded lap, a new split goes where the car reaches it
+      const r = rel(latlng); let at = markers.sectors.findIndex(x => rel(x.getLatLng()) > r); if (at < 0) at = markers.sectors.length;
+      markers.sectors.splice(at, 0, m);
+    } else markers.sectors.push(m); }
   else { if (markers[kind]) map.removeLayer(markers[kind]); markers[kind] = mk(kind, latlng); }
   markDirty(true); render();
   if (kind === "sf" && !v("region") && !v("country") && !v("cc")) geocode(false);   // new track: fill the blanks
 }
 function isP2P(){ return !!markers.finish; }
+function isTiming(m){ return ["sf", "sector", "finish"].includes(m.kind); }
+function timingMarkers(){ const a = []; if (markers.sf) a.push([isP2P() ? "Start" : "Start / finish", markers.sf]);
+  markers.sectors.forEach((m,i) => a.push([`S${i+1}`, m])); if (markers.finish) a.push(["Finish", markers.finish]); return a; }
+function tooClose(latlng, except){
+  for (const [name, m] of timingMarkers()) { if (m === except) continue;
+    const d = L.latLng(latlng).distanceTo(m.getLatLng()); if (d < MIN_GAP) return [name, d]; }
+  return null; }
+function refuseClose(hit){ const msg = `Too close to ${hit[0]} (${Math.round(hit[1])} m) — timing points need at least ${MIN_GAP} m between them, or one crossing can fire both.`;
+  status(msg, "err"); toast("✗ " + msg, true); }
+// ---- a recorded lap: where the car actually went, to check the splits' order and that it passes them ----
+function along(latlng){ const p = L.latLng(latlng); let best = 0, bd = Infinity;
+  for (let i = 0; i < lapPath.length; i++) { const d = p.distanceTo(lapPath[i]); if (d < bd) { bd = d; best = i; } }
+  return [lapCum[best], bd]; }
+function rel(latlng){   // metres from the start along the recorded lap
+  const a = along(latlng)[0]; if (!markers.sf) return a; const s = along(markers.sf.getLatLng())[0], len = lapCum[lapCum.length-1] || 1;
+  return isP2P() ? a - s : ((a - s) % len + len) % len; }
+function splitsInOrder(){ if (!lapPath || !markers.sf) return true;
+  const rs = markers.sectors.map(m => rel(m.getLatLng()));
+  if (!rs.every((x,i) => i === 0 || x > rs[i-1])) return false;
+  return !(markers.finish && rs.length && rel(markers.finish.getLatLng()) <= rs[rs.length-1]); }
+function checkLap(){
+  const box = document.getElementById("lapcheck"), sortb = document.getElementById("sortsplits");
+  if (!lapPath) { box.textContent = ""; sortb.style.display = "none"; return; }
+  const r = parseInt(v("radius") || "50", 10) || 50, msgs = [];
+  const ok = splitsInOrder();
+  if (!ok) msgs.push("The splits aren't in driving order — the lap timer expects S1, S2 … in the order the car reaches them.");
+  for (const [name, m] of timingMarkers()) { const off = along(m.getLatLng())[1];
+    if (off > r) msgs.push(`${name} is ${Math.round(off)} m from the recorded lap — more than the ${r} m radius, so the car may never trigger it.`); }
+  sortb.style.display = ok ? "none" : "";
+  const head = `Checked against lap ${lapInfo.lap} (${(+lapInfo.time).toFixed(3)} s, white line)`;
+  box.textContent = msgs.length ? head + ":\n• " + msgs.join("\n• ") : head + ": splits in driving order, every timing point on the lap.";
+  box.style.whiteSpace = "pre-line"; box.style.color = msgs.length ? "var(--err)" : "var(--ok)"; }
+document.getElementById("sortsplits").onclick = () => {
+  markers.sectors.sort((a, b) => rel(a.getLatLng()) - rel(b.getLatLng())); markDirty(true); render();
+  status("Splits sorted into driving order.", "ok"); };
+document.getElementById("loadlap").onclick = () => document.getElementById("lapfile").click();
+document.getElementById("lapfile").onchange = async e => {
+  const f = e.target.files[0]; e.target.value = ""; if (!f) return;
+  status(`Reading ${f.name} …`, "");
+  const qs = new URLSearchParams({name: f.name});
+  if (markers.sf) { const p = markers.sf.getLatLng(); qs.set("sf", `${p.lat},${p.lng}`); }
+  if (markers.finish) { const p = markers.finish.getLatLng(); qs.set("finish", `${p.lat},${p.lng}`); }
+  let j; try { j = await (await fetch("/api/lap?" + qs, {method: "POST", body: f})).json(); }
+  catch (err) { status("Couldn't read that log.", "err"); return; }
+  if (j.error || !j.path || j.path.length < 2) { status("Couldn't use that log: " + (j.error || "no lap in it"), "err"); return; }
+  lapPath = j.path.map(p => L.latLng(p[0], p[1])); lapCum = [0];
+  for (let i = 1; i < lapPath.length; i++) lapCum.push(lapCum[i-1] + lapPath[i-1].distanceTo(lapPath[i]));
+  lapInfo = j; if (lapLayer) map.removeLayer(lapLayer);
+  lapLayer = L.polyline(lapPath, {color: "#ffffff", weight: 3, opacity: .55}).addTo(map); lapLayer.bringToBack();
+  status(`Lap ${j.lap} (${(+j.time).toFixed(3)} s) from ${f.name} is drawn in white; new splits now go in driving order.`, "ok");
+  if (!markers.sf) map.fitBounds(lapLayer.getBounds().pad(0.2));
+  render(); };
 async function geocode(force){
   if (!markers.sf) { status("Place the start / finish first", "err"); return; }
   const p = markers.sf.getLatLng(); status("Looking up region / country …", "");
@@ -678,6 +777,7 @@ function render(){
     if (m.kind === "sector"){ const up = document.createElement("button"); up.textContent = "↑"; up.onclick = () => { const i = markers.sectors.indexOf(m); if (i>0){ [markers.sectors[i-1], markers.sectors[i]] = [markers.sectors[i], markers.sectors[i-1]]; markDirty(true); render(); } }; li.appendChild(up); }
     li.appendChild(b1); li.appendChild(b2); ul.appendChild(li);
   }
+  checkLap();
 }
 document.querySelectorAll(".tool").forEach(b => b.onclick = () => { tool = b.dataset.t === tool ? null : b.dataset.t; document.querySelectorAll(".tool").forEach(x => x.classList.toggle("on", x.dataset.t === tool)); map.getContainer().style.cursor = tool ? "crosshair" : ""; });
 map.on("click", e => { if (tool) setPoint(tool, e.latlng); });
@@ -714,6 +814,8 @@ document.getElementById("radius").addEventListener("change", () => { const r = d
   else if (n > 300) { r.value = 300; status("Radius capped at 300 m", "err"); } });
 document.getElementById("gmaps").onclick = () => { const c = map.getCenter(); window.open(`https://www.google.com/maps/@${c.lat.toFixed(6)},${c.lng.toFixed(6)},${Math.min(map.getZoom(),20)}z/data=!3m1!1e3`, "_blank"); };
 document.getElementById("save").onclick = async () => {
+  if (!splitsInOrder()) { const msg = "The splits aren't in driving order on the recorded lap — press 'Sort splits into driving order' first.";
+    status(msg, "err"); toast("✗ Not saved: " + msg, true); return; }
   const body = collect(); body.index = idx;
   const r = await fetch("/api/track", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
   const j = await r.json();
@@ -732,6 +834,50 @@ fetch("/api/track?i=" + idx + (libName ? "&lib=" + encodeURIComponent(libName) :
   else { status("New track — place the start/finish first.", ""); } });
 </script></body></html>
 """
+
+
+def recorded_lap_path(raw: bytes, name: str, sf: Optional[LatLng] = None,
+                      finish: Optional[LatLng] = None) -> dict:
+    """The best lap of a recorded log (any format Lap Analysis reads) as a lat/lng path from the start line,
+    for the track editor to check the splits' order and that the car passes them. Uses the track's own
+    start (and finish) when given, so the lap is cut where this track's timing starts."""
+    import tempfile
+    try:
+        from lapanalysis.parser import open_log
+        from lapanalysis.laps import build_session
+    except ImportError as e:
+        raise RuntimeError(f"Lap Analysis isn't available here ({e}).")
+    ext = os.path.splitext(name)[1].lower() or ".csv"
+    fd, path = tempfile.mkstemp(suffix=ext)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(raw)
+        vbo = open_log(path)
+        laps = []
+        if sf:
+            try:
+                sess = build_session(vbo, start_finish_latlon=sf, finish_latlon=finish)
+                laps = list(getattr(sess, "laps", sess) or [])
+            except Exception:  # noqa: BLE001  (the log's own start line instead)
+                laps = []
+        if not laps:
+            sess = build_session(vbo)
+            laps = list(getattr(sess, "laps", sess) or [])
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+    good = ([l for l in laps if l.comparable and l.valid] or [l for l in laps if not l.unfinished] or laps)
+    if not good:
+        raise RuntimeError("No complete lap in that log.")
+    best = min(good, key=lambda l: l.lap_time or float("inf"))
+    step = max(1, len(best.lat) // 2500)
+    pts = [[round(float(a), 6), round(float(b), 6)] for a, b in zip(best.lat[::step], best.lon[::step])]
+    if pts and (pts[-1][0] != round(float(best.lat[-1]), 6) or pts[-1][1] != round(float(best.lon[-1]), 6)):
+        pts.append([round(float(best.lat[-1]), 6), round(float(best.lon[-1]), 6)])
+    return {"lap": best.dash_number or best.number, "time": round(float(best.lap_time or 0), 3),
+            "laps": len(laps), "path": pts}
 
 
 class EditorServer:
@@ -826,6 +972,15 @@ class EditorServer:
             def do_POST(self):
                 u = urlparse(self.path)
                 n = int(self.headers.get("Content-Length") or 0)
+                if u.path == "/api/lap":                 # a recorded log, sent as is: its best lap's path
+                    raw = self.rfile.read(n)
+                    qs = parse_qs(u.query)
+                    pt = lambda k: parse_pt(qs.get(k, [""])[0])  # noqa: E731
+                    try:
+                        self._json(recorded_lap_path(raw, qs.get("name", ["log.csv"])[0], pt("sf"), pt("finish")))
+                    except Exception as e:  # noqa: BLE001
+                        self._json({"error": str(e)})
+                    return
                 data = json.loads(self.rfile.read(n) or b"{}")
                 if u.path == "/api/track":
                     try:

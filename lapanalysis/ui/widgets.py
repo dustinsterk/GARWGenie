@@ -102,6 +102,23 @@ class ClickToggleMixin:
         self._press_pos = _press_point(ev)
         super().mousePressEvent(ev)
 
+    def _hide_auto_button(self) -> None:
+        """pyqtgraph's little boxed "A" (bottom-left, shown after a zoom or pan) switches auto-range back on.
+        Here that fights the fitted view — a plot would refit to every spike, the map to the whole tile
+        mosaic — and nobody could tell what it was for. Hidden; a double-click puts the view back instead."""
+        try:
+            self.getPlotItem().hideButtons()
+        except AttributeError:
+            pass
+
+    def mouseDoubleClickEvent(self, ev):                  # noqa: N802
+        reset = getattr(self, "reset_view", None)
+        if reset is not None and ev.button() == QtCore.Qt.LeftButton and not getattr(self, "_edit_mode", None):
+            reset()
+            ev.accept()
+            return
+        super().mouseDoubleClickEvent(ev)
+
     def mouseReleaseEvent(self, ev):                      # noqa: N802
         super().mouseReleaseEvent(ev)
         start = getattr(self, "_press_pos", None)
@@ -143,6 +160,7 @@ class BasePlot(ClickToggleMixin, pg.PlotWidget):
         self.cursor = cursor
         self.units: UnitSystem = METRIC
         self._init_click()
+        self._hide_auto_button()
         self.setMinimumHeight(60)
         self._preferred_height = height
         self._frozen = (None, None)
@@ -225,6 +243,10 @@ class BasePlot(ClickToggleMixin, pg.PlotWidget):
             return lo - margin, hi + margin
 
         self._frozen = (span(xs, 0.01), span(ys, pad))
+        self._apply_frozen()
+
+    def reset_view(self) -> None:
+        """Double-click: back to the fitted view after zooming or panning."""
         self._apply_frozen()
 
     def _apply_frozen(self) -> None:
@@ -466,6 +488,7 @@ class TrackMap(ClickToggleMixin, pg.PlotWidget):
         super().__init__()
         self.cursor = cursor
         self._init_click()
+        self._hide_auto_button()
         #: None, or "sf"/"sector" while placing a gate line by clicking
         self._edit_mode = None
         self._edit_pts = []          # view-space points collected so far
@@ -676,6 +699,10 @@ class TrackMap(ClickToggleMixin, pg.PlotWidget):
             self._segments.append(item)
         self.frame_track()
         self._place_attribution()
+
+    def reset_view(self) -> None:
+        """Double-click: frame the lap again after zooming or panning."""
+        self.frame_track()
 
     def frame_track(self, padding: float = 0.06) -> None:
         """Frame the racing line, and nothing else.

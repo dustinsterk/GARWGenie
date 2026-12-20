@@ -20,7 +20,8 @@ from ..corners import GripEnvelope
 from ..laps import Session, build_session, channel_label
 from ..parser import open_log, parse_vbo
 from ..export import session_html
-from ..report import fmt_time, insight_report, lap_time_text
+from ..report import (_ACCEL_DISTANCES, _ACCEL_SPEEDS_IMPERIAL, _ACCEL_SPEEDS_METRIC, accel_metrics,
+                      fmt_time, insight_report, lap_time_text)
 from ..units import IMPERIAL, METRIC, UnitSystem
 from ..video import VideoSync, find_video
 from .video_panel import VideoPanel
@@ -349,6 +350,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.lap_table.itemSelectionChanged.connect(self._lap_clicked)
         self.lap_table.horizontalHeader().setStretchLastSection(True)
         lap_group = _group("laps", self.lap_table)
+        self.lap_group = lap_group
 
         self.corner_table = QtWidgets.QTableWidget(0, 1)
         self.corner_table.verticalHeader().setVisible(False)
@@ -774,7 +776,8 @@ class MainWindow(QtWidgets.QMainWindow):
                 mark = ("  (resumed)" if lap.resumed else
                         "" if lap.valid or lap.unfinished else
                         f"  ({lap.note})" if lap.note in ("in lap", "out lap") else "  (excluded)")
-                box.addItem(f"{'Run' if lap.unfinished else 'Lap'} {lap.number} — {lap_time_text(lap)}{mark}",
+                word = "Run" if lap.unfinished or getattr(session, "mode", "laps") != "laps" else "Lap"
+                box.addItem(f"{word} {lap.number} — {lap_time_text(lap)}{mark}",
                             lap.number)
             box.blockSignals(False)
             fit_combo(box)
@@ -795,6 +798,12 @@ class MainWindow(QtWidgets.QMainWindow):
         from ..sectors import best_sectors, build_sectors, sector_times
         laps = self.session.laps
         best = self.session.best_lap()
+        runs = getattr(self.session, "mode", "laps") == "runs"
+        self.lap_group.setTitle("runs" if runs else "laps")
+        self.focus_box.setVisible(not runs)        # corner coaching modes mean nothing on a straight-line run
+        if runs:
+            self._populate_runs(laps, best)
+            return
 
         sec = None
         try:
@@ -839,6 +848,75 @@ class MainWindow(QtWidgets.QMainWindow):
                     item.setForeground(QtGui.QColor("#5a616e"))
                 self.lap_table.setItem(r, c, item)
         self.lap_table.resizeColumnsToContents()
+
+    def _populate_runs(self, runs, best) -> None:
+        """Straight-line runs (acceleration pulls, drag passes): runs differ in length, so the delta is over
+        the distance every run covered — as in GARW Genie's own Lap Analysis tab."""
+        common = min((r.length for r in runs), default=0.0)
+        cols = ["Run", "Time", "Δ same dist", ""]
+        self.lap_table.setColumnCount(len(cols))
+        self.lap_table.setHorizontalHeaderLabels(cols)
+        self.lap_table.setRowCount(len(runs))
+        for r, run in enumerate(runs):
+            if best is None or run is best:
+                delta = "—"
+            else:
+                d = float(np.interp(common, run.s, run.t) - np.interp(common, best.s, best.t))
+                delta = f"{d:+.3f}"
+            note = ("★ quickest  " if run is best else "") + (run.note or "")
+            for c, text in enumerate([str(run.number), lap_time_text(run), delta, note.strip()]):
+                item = QtWidgets.QTableWidgetItem(text)
+                if c > 0:
+                    item.setTextAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
+                if run is best:
+                    item.setForeground(QtGui.QColor(REF_COLOUR))
+                self.lap_table.setItem(r, c, item)
+        self.lap_table.resizeColumnsToContents()
+
+    def _runs_panel(self) -> str:
+        """The straight-line benchmarks for every run (0-60 / 0-100, 60 ft … 1/4 mi, top speed, peak g),
+        timed from launch, with the run being looked at against the reference over their common distance."""
+        a, u = self.analysis, self.units
+        imperial = getattr(u, "speed_label", "km/h") == "mph"
+        speeds = _ACCEL_SPEEDS_IMPERIAL if imperial else _ACCEL_SPEEDS_METRIC
+        conv = (lambda ms: ms / 0.44704) if imperial else (lambda ms: ms * 3.6)
+        rows = [(r, accel_metrics(r)) for r in self.session.laps]
+        cols = ([lab for lab, _ in speeds if any(lab in m for _, m in rows)]
+                + [lab for lab, _ in _ACCEL_DISTANCES if any(lab in m for _, m in rows)])
+        best = self.session.best_lap()
+        th = "style='color:#6b7280;font-weight:normal;padding:2px 6px;text-align:right'"
+        out = ["<div style='color:#6b7280;font-size:10px;letter-spacing:1px;margin-top:4px'>STRAIGHT-LINE RUNS</div>",
+               "<div style='color:#7f8794;margin:4px 0 8px'>Timed from launch (first movement, no drag-strip "
+               "rollout). Distances show time @ trap speed.</div>",
+               "<table cellspacing='0' style='border-collapse:collapse'><tr>"
+               f"<th {th}>Run</th>" + "".join(f"<th {th}>{c}</th>" for c in cols)
+               + f"<th {th}>Top {u.speed_label}</th><th {th}>Peak g</th></tr>"]
+        for run, m in rows:
+            colour = (REF_COLOUR if run is best else CMP_COLOUR if a is not None and run is a.lap else "#c8ccd4")
+            weight = "bold" if a is not None and run is a.lap else "normal"
+            td = f"style='color:{colour};font-weight:{weight};padding:2px 6px;text-align:right;white-space:nowrap'"
+            cells = []
+            for c in cols:
+                val = m.get(c)
+                if val is None:
+                    cells.append("—")
+                elif isinstance(val, tuple):
+                    cells.append(f"{val[0]:.2f}s @ {conv(val[1]):.0f}")
+                else:
+                    cells.append(f"{val:.2f}s")
+            peak = m["peak_g"]
+            out.append(f"<tr><td {td}>{run.number}{' ★' if run is best else ''}</td>"
+                       + "".join(f"<td {td}>{c}</td>" for c in cells)
+                       + f"<td {td}>{conv(m['top']):.1f}</td><td {td}>{'—' if peak != peak else f'{peak:.2f}'}</td></tr>")
+        out.append("</table>")
+        if a is not None and a.reference is not None and a.reference is not a.lap:
+            lap, ref = a.lap, a.reference
+            common = min(lap.length, ref.length)
+            ta, tb = float(np.interp(common, lap.s, lap.t)), float(np.interp(common, ref.s, ref.t))
+            out.append(f"<div style='margin-top:12px'>Run <b>{lap.number}</b> vs run <b>{ref.number}</b> over the "
+                       f"{u.d_s(common)} both covered: {ta:.2f}s vs {tb:.2f}s "
+                       f"(<b>{ta - tb:+.2f}s</b>)</div>")
+        return "".join(out)
 
     def _select_lap_row(self, number: int) -> None:
         """Highlight the compared lap in the list without looping back.
@@ -926,7 +1004,20 @@ class MainWindow(QtWidgets.QMainWindow):
         tb, _ = theoretical_best(self.session.stats_laps,
                                  a.corners)
         best = self.session.best_lap()
-        if lap.resumed:
+        if getattr(self.session, "mode", "laps") == "runs":
+            # straight-line runs: compared over the distance both covered; corners and a theoretical best
+            # are circuit ideas and say nothing here
+            line = (f"<b>Run {lap.number}</b> {fmt_time(lap.lap_time)} · {self.units.length_s(lap.length)}")
+            if ref is not None and ref is not lap:
+                common = min(lap.length, ref.length)
+                ta, tb_ = float(np.interp(common, lap.s, lap.t)), float(np.interp(common, ref.s, ref.t))
+                line += (f" &nbsp; vs ref <b>run {ref.number}</b> &nbsp;<span style='color:{CMP_COLOUR}'>"
+                         f"{ta - tb_:+.3f}s</span><br><span style='color:#6b7280'>over the "
+                         f"{self.units.d_s(common)} both covered · straight-line run, timed from launch</span>")
+            else:
+                line += "<br><span style='color:#6b7280'>straight-line run, timed from launch</span>"
+            self.summary.setText(line)
+        elif lap.resumed:
             self.summary.setText(
                 f"<b>Lap {lap.number}</b> {fmt_time(lap.lap_time)} &nbsp;<span style='color:#d29922'>"
                 f"Resumed</span> <span style='color:#6b7280'>— carried on across a restart; the recording "
@@ -1732,6 +1823,9 @@ class MainWindow(QtWidgets.QMainWindow):
         """
         a = self.analysis
         if a is None:
+            return
+        if getattr(self.session, "mode", "laps") == "runs":
+            self.insight_view.setHtml("<div style='font-family:sans-serif'>" + self._runs_panel() + "</div>")
             return
         mode = self.focus_box.currentIndex()
         u = self.units
