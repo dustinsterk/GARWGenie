@@ -110,7 +110,7 @@ except Exception as _e:  # pragma: no cover — not just ImportError: a broken d
     PARAMIKO_ERROR = f"{type(_e).__name__}: {_e}"
 
 APP_NAME = "GARW Genie"
-APP_VERSION = "6.3.2"
+APP_VERSION = "6.3.3"
 
 TARGET_SSID = "GARW"
 WIFI_PASSWORD = "garwicxX"      # the unit's own hotspot; editable in the header
@@ -2249,6 +2249,10 @@ def ble_scan(seconds: float, log) -> List[Tuple[str, str, Optional[int], bool]]:
 # ---------------------------------------------------------------------------
 USB_LABEL = "LAPTIMER"
 USB_FOLDER = "laptimerdata"
+#: the LapTimer writes its session logs (S####_….csv) into laptimerdata/sessions and keeps their …_summary.csv
+#: (+ .bak) and …_sbest.txt in laptimerdata itself; older versions wrote the logs there too. Prepare makes both
+#: folders; lap data is listed from both, and a download keeps that layout so Lap Analysis finds the summaries.
+USB_SESSIONS = "sessions"
 
 
 @dataclass
@@ -2320,7 +2324,7 @@ def usb_prepare(disk: UsbDisk, log, progress=None) -> str:
             mount = info.get("MountPoint") or ""
         if not mount:
             raise RuntimeError("The stick was formatted but macOS didn't mount it — unplug it, plug it back in and create "
-                               f"a folder called {USB_FOLDER} on it by hand.")
+                               f"a folder called {USB_FOLDER} with a {USB_SESSIONS} folder inside it, by hand.")
     elif sys.platform == "win32":
         num = disk.device.replace("PHYSICALDRIVE", "")
         # FAT32 on Windows caps a volume at 32 GB, so bigger sticks get a 32 GB partition (the GARW doesn't need more).
@@ -2349,7 +2353,7 @@ try {{
   Format-Volume -Partition $p -FileSystem FAT32 -NewFileSystemLabel {USB_LABEL} -Confirm:$false | Out-Null
   Start-Sleep -Seconds 2
   $letter = (Get-Partition -DiskNumber {num} | Where-Object DriveLetter).DriveLetter | Select-Object -First 1
-  New-Item -ItemType Directory -Path "$($letter):\\{USB_FOLDER}" -Force | Out-Null
+  New-Item -ItemType Directory -Path "$($letter):\\{USB_FOLDER}\\{USB_SESSIONS}" -Force | Out-Null
   "OK $($letter):" | Out-File -FilePath '{logf}' -Encoding ascii
 }} catch {{
   "ERR $($_.Exception.Message)" | Out-File -FilePath '{logf}' -Encoding ascii
@@ -2376,15 +2380,15 @@ try {{
         r = subprocess.run(["udisksctl", "mount", "-b", part], capture_output=True, text=True, timeout=60)
         m = re.search(r" at (\S+)", r.stdout or "")
         if not m:
-            raise RuntimeError(f"Formatted, but couldn't mount {part} to create the folder — mount it and create {USB_FOLDER} by hand.")
+            raise RuntimeError(f"Formatted, but couldn't mount {part} to create the folder — mount it and create {USB_FOLDER}/{USB_SESSIONS} by hand.")
         mount = m.group(1).rstrip(".")
-    folder = Path(mount) / USB_FOLDER
-    folder.mkdir(exist_ok=True)
+    folder = Path(mount) / USB_FOLDER / USB_SESSIONS
+    folder.mkdir(parents=True, exist_ok=True)
     if not folder.is_dir():
-        raise RuntimeError(f"Formatted, but the {USB_FOLDER} folder couldn't be created on {mount}.")
+        raise RuntimeError(f"Formatted, but the {USB_FOLDER}/{USB_SESSIONS} folder couldn't be created on {mount}.")
     usb_tidy(mount, log)
     usb_eject(disk, mount, log)
-    log(f"Stick ready: FAT32 '{USB_LABEL}' with the {USB_FOLDER} folder.")
+    log(f"Stick ready: FAT32 '{USB_LABEL}' with the {USB_FOLDER}/{USB_SESSIONS} folder.")
     return mount
 
 
@@ -3017,11 +3021,11 @@ class IC7Device:
 
     # The LapTimer can't delete files: when it moves a session from the unit to the USB stick it empties the
     # old copy instead. Those 0-byte leftovers in /opt/IC7/laptimerdata are safe to remove.
-    LAPDATA_EMPTY_JUNK = re.compile(r"^S\d{4,}_[^/]*(\.csv|_sbest\.txt|\.bak)$")   # S0007_…csv / _summary.csv / _sbest.txt / .bak
+    LAPDATA_EMPTY_JUNK = re.compile(r"^(sessions/)?S\d{4,}_[^/]*(\.csv|_sbest\.txt|\.bak)$")   # S0007_…csv / _summary.csv / _sbest.txt / .bak
 
     def remove_empty_laptimer_files(self, files: List[Tuple[str, int, float]], live=()) -> List[str]:
-        """Delete the 0-byte S####_….csv, …_summary.csv, …_sbest.txt and ….bak files in the unit's own laptimerdata folder (not
-        its subfolders, never the USB stick). Skipped: anything that changed while the list was read (`live`)
+        """Delete the 0-byte S####_….csv, …_summary.csv, …_sbest.txt and ….bak files in the unit's own laptimerdata folder
+        and its sessions folder (no other subfolder, never the USB stick). Skipped: anything that changed while the list was read (`live`)
         and anything a process has open. Each file is checked again on the unit right before it goes, so one
         the dash started writing in the meantime stays. Returns the names removed."""
         base = _lt.LAPTIMER_DATA_DIR
@@ -8771,7 +8775,7 @@ def run_gui(initial_zip: Optional[str] = None):
     usb_box = ttk.LabelFrame(tab_lap, text="  Lap data  ", padding=(10, 2, 10, 6))
     usb_box.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(4, 0))
     ttk.Label(usb_box, style="Muted.TLabel", wraplength=900, justify="left",
-              text=f"Sessions log to a USB stick ({USB_FOLDER} folder, FAT32) when one is in the GARW, otherwise to {_lt.LAPTIMER_DATA_DIR if _lt else ''}. "
+              text=f"Sessions log to a USB stick ({USB_FOLDER}/{USB_SESSIONS} folder, FAT32) when one is in the GARW, otherwise to {_lt.LAPTIMER_DATA_DIR if _lt else ''}/{USB_SESSIONS}. "
                    "Download copies those files here (settings/MAC files left out); Prepare erases a removable drive and sets it up for the GARW.").grid(row=0, column=0, sticky="w")
     lapdata_btn = ttk.Button(usb_box, text="Download lap data…", style="Accent.TButton")
     lapdata_btn.grid(row=0, column=1, sticky="e", padx=(12, 0))
@@ -8818,7 +8822,7 @@ def run_gui(initial_zip: Optional[str] = None):
             fill()
         ttk.Label(frm, style="Warn.TLabel", wraplength=640, justify="left",
                   text=f"EVERYTHING on the selected drive is erased. It becomes one FAT32 volume named {USB_LABEL} with an empty "
-                       f"'{USB_FOLDER}' folder. Type ERASE to confirm:").grid(row=2, column=0, columnspan=3, sticky="w", pady=(10, 0))
+                       f"'{USB_FOLDER}' folder (with '{USB_SESSIONS}' inside it for the session logs). Type ERASE to confirm:").grid(row=2, column=0, columnspan=3, sticky="w", pady=(10, 0))
         confirm_var = tk.StringVar()
         erase_row = ttk.Frame(frm)
         erase_row.grid(row=3, column=0, sticky="w", pady=(6, 0))
@@ -8849,7 +8853,7 @@ def run_gui(initial_zip: Optional[str] = None):
                 log("=" * 60)
                 log(f"USB STICK: {disk.name} ({disk.size_text}, {disk.device})")
                 mount = usb_prepare(disk, log)
-                ui(lambda: messagebox.showinfo(APP_NAME, f"USB stick ready: FAT32 '{USB_LABEL}' with the {USB_FOLDER} folder.\n\n"
+                ui(lambda: messagebox.showinfo(APP_NAME, f"USB stick ready: FAT32 '{USB_LABEL}' with the {USB_FOLDER}/{USB_SESSIONS} folder.\n\n"
                                                            "It has been ejected so your computer can't add its hidden files — "
                                                            "unplug it and put it in the GARW.", parent=root))
             start(worker)

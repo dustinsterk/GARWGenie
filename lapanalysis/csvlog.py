@@ -705,12 +705,25 @@ def split_lines_from_sector_column(vbo: VboFile, half_width_m: float = 20.0,
 # --------------------------------------------------------------------------
 
 
+def log_folders(path: str) -> List[str]:
+    """Folders to look in for a session log's companion files: its own, and — for a log in a `sessions`
+    folder — the folder above it. Current LapTimer versions write the session CSVs to
+    laptimerdata/sessions but keep the `…_summary.csv`, `…_sbest.txt`, `.bak` and diagnostics files in
+    laptimerdata itself (a download keeps that layout)."""
+    folder = os.path.dirname(os.path.abspath(path))
+    out = [folder]
+    if os.path.basename(folder).lower() == "sessions":
+        out.append(os.path.dirname(folder))
+    return out
+
+
 def find_summary(path: str) -> Optional[str]:
     """The `…_summary.csv` written beside a GARW LapTimer session log, or None.
 
     Tried as `<log stem>_summary.csv`, then without a `laptimer_` prefix the download may have added (in
-    either direction), then any `*_summary.csv` in the folder whose name contains the log's stem."""
-    folder, name = os.path.split(os.path.abspath(path))
+    either direction), then any `*_summary.csv` in the folder whose name contains the log's stem. A log in a
+    `sessions` folder is also matched against the folder above it (see log_folders)."""
+    name = os.path.basename(path)
     stem, _ext = os.path.splitext(name)
     if stem.lower().endswith("_summary"):
         return None                                   # this IS a summary
@@ -725,18 +738,19 @@ def find_summary(path: str) -> Optional[str]:
             return os.path.isfile(p) and os.path.getsize(p) > 0
         except OSError:
             return False
-    for c in cands:
-        for suffix in ("_summary.csv", "_summary.CSV"):
-            p = os.path.join(folder, c + suffix)
-            if usable(p):
-                return p
     core = cands[-1] if stem.lower().startswith("laptimer_") else stem
-    try:
-        for f in sorted(os.listdir(folder)):
-            if f.lower().endswith("_summary.csv") and core.lower() in f.lower() and usable(os.path.join(folder, f)):
-                return os.path.join(folder, f)
-    except OSError:
-        pass
+    for folder in log_folders(path):
+        for c in cands:
+            for suffix in ("_summary.csv", "_summary.CSV"):
+                p = os.path.join(folder, c + suffix)
+                if usable(p):
+                    return p
+        try:
+            for f in sorted(os.listdir(folder)):
+                if f.lower().endswith("_summary.csv") and core.lower() in f.lower() and usable(os.path.join(folder, f)):
+                    return os.path.join(folder, f)
+        except OSError:
+            pass
     return None
 
 
@@ -851,17 +865,18 @@ def is_best_file(path: str) -> bool:
 
 def find_session_best(path: str) -> Optional[str]:
     """<log>_sbest.txt next to a session log — the dash's session-best lap — if it's there and not emptied.
-    Also tried with / without the 'laptimer_' prefix the dash puts on files at the top of a stick."""
-    folder, name = os.path.split(os.path.abspath(path))
-    stem = os.path.splitext(name)[0]
+    Also tried with / without the 'laptimer_' prefix the dash puts on files at the top of a stick, and in the
+    folder above a `sessions` folder (see log_folders)."""
+    stem = os.path.splitext(os.path.basename(path))[0]
     alt = stem[len("laptimer_"):] if stem.lower().startswith("laptimer_") else "laptimer_" + stem
-    for st in (stem, alt):
-        p = os.path.join(folder, st + "_sbest.txt")
-        try:
-            if os.path.getsize(p) > 0:
-                return p
-        except OSError:
-            pass
+    for folder in log_folders(path):
+        for st in (stem, alt):
+            p = os.path.join(folder, st + "_sbest.txt")
+            try:
+                if os.path.getsize(p) > 0:
+                    return p
+            except OSError:
+                pass
     return None
 
 
@@ -1044,16 +1059,20 @@ def find_diag(path: str) -> Optional[str]:
     only one naming this log (or its session number) is used — another session's file would describe a
     different drive. A file that names no session falls back to the one nearest in time (by the stamps in
     the names, within a day)."""
-    folder, name = os.path.split(os.path.abspath(path))
+    name = os.path.basename(path)
     m = re.match(r"(?:laptimer_)?(S\d+)_", name, re.I)
     session = m.group(1).upper() if m else ""
     t_log = _stamp_minutes(name)
     named, nearest = None, None
-    try:
-        names = os.listdir(folder)
-    except OSError:
+    names = []
+    for folder in log_folders(path):          # beside the log, and above a sessions folder
+        try:
+            names += [(folder, f) for f in os.listdir(folder)]
+        except OSError:
+            pass
+    if not names:
         return None
-    for f in names:
+    for folder, f in names:
         if not (f.lower().startswith("laptimer_diag_") and f.lower().endswith(".txt")):
             continue
         p = os.path.join(folder, f)
