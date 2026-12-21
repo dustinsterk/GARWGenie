@@ -962,6 +962,17 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         a = self.analysis
         ref, lap = a.reference, a.lap
+        # the LapTimer dash's own coach on this session (same corners, targets and words as on the car)
+        key = (id(self.session), ref.number if ref is not None else None, self.units.name)
+        if getattr(self, "_coach_key", None) != key:
+            self._coach_key = key
+            try:
+                from ..coach import coach_session
+                self.coach = coach_session(self.session, reference_number=ref.number if ref is not None else None,
+                                           imperial=self.units.name == "imperial")
+            except Exception:                            # noqa: BLE001  (never at the cost of the analysis)
+                traceback.print_exc()
+                self.coach = None
 
         for w in [self.speed, self.delta, self.readout] + \
                 [r["plot"] for r in self.channel_rows]:
@@ -1834,11 +1845,13 @@ class MainWindow(QtWidgets.QMainWindow):
         if mode == 0:
             html.append(self._cursor_panel())
         elif mode == 1:
+            html.append(self._coach_html(numbers=False))
             html.append(self._losses_bars(limit=3))
             top = {c.corner.name for c in a.top_losses(3)}
             items = [i for i in a.comparative if i.corner in top][:6]
             html.append(self._insight_block("WHAT TO FIX FIRST", items))
         else:
+            html.append(self._coach_html(numbers=True))
             html.append(self._losses_bars(limit=6))
             html.append(self._insight_block("WHAT CAUSED IT", a.comparative[:12]))
             html.append(self._insight_block("TECHNIQUE NOTES", a.absolute[:12]))
@@ -1857,6 +1870,71 @@ class MainWindow(QtWidgets.QMainWindow):
                 "</div>")
         html.append("</div>")
         self.insight_view.setHtml("".join(html))
+
+    def _coach_corner(self, corner):
+        """The coach's corner for one of Genie's (they're found the same way on the same lap, so their
+        numbers match; matched by position in case a double apex splits differently)."""
+        rep = getattr(self, "coach", None)
+        if rep is None:
+            return None
+        mid = 0.5 * (corner.s_start + corner.s_end)
+        return next((c for c in rep.corners if c["sStart"] - 30 <= mid <= c["sEnd"] + 30), None)
+
+    def _coach_html(self, numbers: bool) -> str:
+        """The LapTimer coach's view of the session and of the lap being looked at, in the dash's words."""
+        from ..coach import dash_time
+        rep = getattr(self, "coach", None)
+        a = self.analysis
+        if rep is None or a is None:
+            return ""
+        esc = lambda t: (t or "").replace("&", "&amp;").replace("<", "&lt;")   # noqa: E731
+        out = ["<div style='color:#6b7280;font-size:10px;letter-spacing:1px;margin-top:4px'>LAPTIMER COACH</div>"]
+        if not rep.ready:
+            out.append(f"<div style='color:#7f8794;margin:4px 0'>Watching: {rep.laps_watched} of 3 laps — the dash "
+                       "starts coaching after 3.</div>")
+        elif rep.summary:
+            out.append("<div style='color:#7f8794;margin:4px 0'>Session focus, as the dash's recap says it:</div>")
+            for it in rep.summary:
+                out.append(f"<div style='margin:5px 0;padding-left:7px;border-left:2px solid {REF_COLOUR}'>"
+                           f"<b style='color:{REF_COLOUR}'>T{it['n']}</b> {esc(it['what']) or 'no single cause'} "
+                           f"<span style='color:#6b7280'>{it['lossMs'] / 1000:.2f}s a lap</span></div>")
+        else:
+            out.append("<div style='color:#3dd68c;margin:4px 0'>No corner is losing 0.05 s a lap against its best run.</div>")
+        cl = rep.lap(a.lap.number)
+        q = lambda ts: " · ".join(f"“{esc(t)}”" for t in ts)  # noqa: E731
+        if cl is not None and (not rep.reference or cl.number != rep.reference):
+            tips = [t for _n, t in sorted(cl.next_tips.items())]
+            dash = (getattr(rep, "logged_laps", None) or {}).get(cl.number)
+            if dash:
+                # the log carries what the dash really said: that first, Genie's replay of it after
+                out.append("<div style='margin-top:8px;color:#c8ccd4'><span style='color:#7f8794'>On the dash, "
+                           "during this lap:</span> " + (q(dash["during"]) or "nothing") + "</div>")
+                if dash["after"]:
+                    out.append("<div style='margin-top:4px;color:#c8ccd4'><span style='color:#7f8794'>At the line "
+                               "after it:</span> " + q(dash["after"]) + "</div>")
+                lab = ("<div style='margin-top:8px;color:#7f8794'>Genie's replay — said: ", "Next lap: ")
+                if cl.said or tips:
+                    out.append(lab[0] + (q(t for _s, t in cl.said) or "nothing")
+                               + (f"<br>{lab[1]}{q(tips)}" if tips else "") + "</div>")
+            else:
+                if cl.said:
+                    out.append("<div style='margin-top:8px;color:#c8ccd4'>Said during this lap: "
+                               + q(t for _s, t in cl.said) + "</div>")
+                if tips:
+                    out.append("<div style='margin-top:4px;color:#c8ccd4'>Before the next lap: "
+                               + q(tips) + "</div>")
+            if numbers and cl.verdicts:
+                out.append("<div style='color:#7f8794;margin-top:8px'>This lap, corner by corner (against each "
+                           "corner's best run this session):</div>")
+                for n, (plain, adv) in sorted(cl.verdicts.items()):
+                    loss = cl.losses.get(n)
+                    out.append(f"<div style='margin:3px 0'><b>T{n}</b> {esc(adv or plain)}"
+                               + (f" <span style='color:#6b7280'>{loss / 1000:+.2f}s</span>" if loss is not None else "")
+                               + "</div>")
+        if rep.best_optimal_ms > 0:
+            out.append(f"<div style='margin-top:8px;color:#7f8794'>Stitched best lap (each corner's best run): "
+                       f"<b style='color:#c8ccd4'>{dash_time(rep.best_optimal_ms)}</b></div>")
+        return "".join(out)
 
     def _cursor_panel(self) -> str:
         """Everything about the corner the playhead is in — and nothing else."""
@@ -1914,6 +1992,21 @@ class MainWindow(QtWidgets.QMainWindow):
                 f'<td style="color:#e8ecf2;font-family:SF Mono,Menlo,DejaVu Sans Mono,Consolas,Liberation Mono,monospace">{val}</td>'
                 f"{refc}</tr>")
         out.append("</table>")
+
+        cc = self._coach_corner(corner)
+        rep = getattr(self, "coach", None)
+        if cc is not None and rep is not None:
+            cl = rep.lap(a.lap.number)
+            verdict = cl.verdicts.get(cc["n"]) if cl is not None else None
+            focus = next((it for it in rep.summary if it["n"] == cc["n"]), None)
+            if verdict or focus:
+                out.append(f"<div style='margin:6px 0 4px;padding:6px 8px;border-left:3px solid {REF_COLOUR};"
+                           f"background:#161a20'><span style='color:#6b7280;font-size:10px;letter-spacing:1px'>"
+                           f"LAPTIMER COACH</span><br>"
+                           + (f"<b>{verdict[0][:1].upper() + verdict[0][1:]}</b>" if verdict else "")
+                           + (f"<div style='color:#7f8794'>Session focus: {focus['what'] or 'no single cause'}, "
+                              f"{focus['lossMs'] / 1000:.2f}s a lap</div>" if focus else "")
+                           + "</div>")
 
         items = []
         if comp is not None:

@@ -387,6 +387,26 @@ def parse_csv(path: str, delimiter: Optional[str] = None) -> VboFile:
             dash_version, track_name = parse_dash_header(ln)
             break
     comments = [ln.lstrip()[1:].strip().rstrip("\x1e").strip() for ln in lines if ln.lstrip().startswith("#")]
+    # where each note sits among the rows: the first field (the dash's Time (s)) of the rows either side, so
+    # notes such as the coach's can be put with the lap they were written in (None where it isn't a number)
+    comment_at: List[Tuple[Optional[float], Optional[float]]] = []
+    prev_t, open_ix = None, []
+    for ln in lines:
+        st = ln.lstrip()
+        if st.startswith("#"):
+            comment_at.append((prev_t, None))
+            open_ix.append(len(comment_at) - 1)
+            continue
+        if not st:
+            continue
+        try:
+            tv = float(re.split(r"[,;\t]", st, 1)[0])
+        except ValueError:
+            continue
+        prev_t = tv
+        for k in open_ix:
+            comment_at[k] = (comment_at[k][0], tv)
+        open_ix = []
     lines = [ln for ln in lines if ln.strip() and not ln.lstrip().startswith("#")]
     # The GARW LapTimer ends every complete row with 0x1E. It writes once a second, so a power cut can leave
     # the last row cut short — without its 0x1E. When the file's rows carry the marker, a row without it is
@@ -570,6 +590,8 @@ def parse_csv(path: str, delimiter: Optional[str] = None) -> VboFile:
 
     vbo.dash_version = dash_version
     vbo.dash_health = dash_health(comments)
+    vbo.dash_comments = comments          # the dash's own '#' notes, in order (the coach's among them)
+    vbo.dash_comment_at = comment_at      # (time of the row before, time of the row after) for each note
     if dash_version:
         jumps = np.diff(vbo.channels["t"])
         weeks = int(np.count_nonzero(jumps > 500000.0))

@@ -192,6 +192,67 @@ def accel_block(session: Session, units=None) -> str:
     return "\n".join(lines)
 
 
+def coach_block(rep, lap_number: Optional[int] = None, units=None) -> str:
+    """The LapTimer dash's own coach (lapanalysis/coach.py, the same logic as its Coach.js): the session's
+    focus corners and what to work on in each, the stitched best lap, and for one lap what the coach said
+    during it and would say before the next."""
+    from .coach import dash_time
+    from .units import METRIC
+    u = units or METRIC
+    if rep is None:
+        return ""
+    ref = rep.reference
+    lines = ["LAPTIMER COACH  (the dash's built-in coach: the same corners, targets and words as on the car)"]
+    names = ", ".join(f"T{c['n']}" for c in rep.corners)
+    import os
+    src = (f"the saved best lap {fmt_time(rep.reference_ms / 1000)} ({os.path.basename(rep.reference_file)})"
+           if getattr(rep, "reference_file", "") and not ref else f"lap {ref} (the reference)")
+    lines.append(f"Corners {names} found on {src}; {rep.laps_watched} lap(s) watched"
+                 + ("." if rep.ready else " — the coach speaks once 3 laps are watched."))
+    if getattr(rep, "logged", None):
+        lines.append("This log has the dash's own coach notes: they're shown as the dash said them, next to "
+                     "Genie's replay (the same coach run again on the logged laps — normally word for word; "
+                     "where they differ, the dash's notes are the record).")
+    if rep.summary:
+        lines.append("Focus for this session (what the coach's recap says):")
+        for it in rep.summary:
+            lines.append(f"  T{it['n']}: {it['what'] or 'no single cause'} — costs {it['lossMs'] / 1000:.2f}s a lap")
+    elif rep.ready:
+        lines.append("Focus: no corner is losing 0.05 s a lap or more against its best run.")
+    if rep.best_optimal_ms > 0:
+        lines.append(f"Stitched best lap (each corner's best run this session, every piece really driven): "
+                     f"{dash_time(rep.best_optimal_ms)}")
+    lap = rep.lap(lap_number) if lap_number is not None else None
+    if lap is not None:
+        lines.append("")
+        if ref and lap.number == ref:
+            lines.append(f"Lap {lap.number} is the reference: its corners are the coach's starting targets.")
+        else:
+            dash = (getattr(rep, "logged_laps", None) or {}).get(lap.number)
+            q = lambda ts: " · ".join(f"“{t}”" for t in ts)  # noqa: E731
+            if dash:
+                # the log carries the dash's own words: those first, as said on the car
+                lines.append(f"On the dash (its own notes in this log) — during lap {lap.number}: "
+                             + (q(dash["during"]) or "nothing"))
+                if dash["after"]:
+                    lines.append("  at the line after it: " + q(dash["after"]))
+                pre = "Genie's replay of the same coach: "
+            else:
+                pre = ""
+            if lap.said:
+                lines.append(f"{pre}during lap {lap.number} it says: " + q(t for _s, t in lap.said))
+            if lap.next_tips:
+                lines.append(("  " if pre else "") + "Before the next lap it would say: "
+                             + q(t for _n, t in sorted(lap.next_tips.items())))
+            if lap.losses:
+                lines.append(f"Lap {lap.number} against each corner's best run: "
+                             + " · ".join(f"T{n} {ms / 1000:+.2f}s" for n, ms in sorted(lap.losses.items())))
+            if lap.verdicts:
+                for n, (plain, numbers) in sorted(lap.verdicts.items()):
+                    lines.append(f"  T{n}: {numbers or plain}")
+    return "\n".join(lines)
+
+
 def insight_report(analysis: LapAnalysis, session: Optional[Session] = None,
                    max_items: int = 14, units=None) -> str:
     lines: List[str] = []
@@ -211,6 +272,19 @@ def insight_report(analysis: LapAnalysis, session: Optional[Session] = None,
         return "\n".join(lines)
     lap = analysis.lap
     ref = analysis.reference
+
+    if session is not None and getattr(session, "mode", "laps") == "laps":
+        # the dash's own coach first: what the driver hears on track, so the report starts from the same advice
+        try:
+            from .coach import coach_session
+            imperial = getattr(units, "speed_label", "km/h") == "mph"
+            crep = coach_session(session, reference_number=ref.number if ref is not None else None,
+                                 imperial=imperial)
+            block = coach_block(crep, lap.number, units)
+            if block:
+                lines += [block, ""]
+        except Exception:                                # noqa: BLE001  (never at the cost of the report)
+            pass
 
     lines.append("=" * 70)
     if lap.resumed:

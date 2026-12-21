@@ -43,7 +43,10 @@ def straight_after(corner: Corner, corners: Sequence[Corner],
                    lap_length: float) -> float:
     """Meters of open track between this corner's exit and the next turn-in."""
     later = [c for c in corners if c.s_start > corner.s_end]
-    nxt = min(later, key=lambda c: c.s_start).s_start if later else lap_length
+    if later:
+        nxt = min(later, key=lambda c: c.s_start).s_start
+    else:   # the last corner: its straight runs over the line to the first corner (as the coach counts it)
+        nxt = lap_length + (min(c.s_start for c in corners) if corners else 0.0)
     return float(max(0.0, nxt - corner.s_end))
 
 
@@ -120,6 +123,9 @@ class LineDeviation:
     max_abs: float
     mean_abs: float
     direction: str                  # 'L' or 'R', the corner's handedness
+    #: the LapTimer coach's approach line: mean offset over the 40 .. 5 m before the reference's turn-in
+    #: (NaN when there aren't enough samples there)
+    approach: float = float("nan")
 
     def _wide(self, offset: float) -> float:
         # in a left-hander, being to the *right* of the reference is wider
@@ -181,7 +187,22 @@ class LapAnalysis:
 
 T_BRAKE_M = 6.0        # meters of brake-point difference worth mentioning
 T_SPEED_KMH = 1.5      # km/h difference worth mentioning
-T_COAST_S = 0.12       # seconds of coasting difference
+# The thresholds below are the LapTimer coach's (lapanalysis/coach.py — the dash's Coach.js), so a cause
+# Genie reports is one the dash would coach, and the other way round.
+T_COAST_S = 0.4        # seconds more coasting than the reference (and at least COAST_MIN_S in all)
+COAST_MIN_S = 0.6
+T_TURNIN_M = 8.0       # meters of turn-in difference
+T_POWER_M = 10.0       # meters later on the power
+T_APPROACH_M = 1.5     # meters across on the approach (40 .. 5 m before the turn-in)
+MAX_APPROACH_M = 8.0   # more than this: another line altogether (traffic, a pass), not a technique point
+MAX_DIFF_M = 60.0      # brake / turn-in / power differences beyond this are an odd lap, not technique
+LIFT_G, FLAT_G = -0.20, -0.12
+MAX_APEX_KMH = 15.0    # apex / exit speed this far off the reference: an odd run, not technique
+#: where in the corner each kind of finding happens: the earliest mistake is the cause of the later ones
+#: (braking early is why the apex is slow), so a corner's findings are listed in this order — the first
+#: is the one the coach would say
+PHASE = {"braking": 1, "lift": 1, "approach": 2, "turnin": 3, "line": 3, "apex": 4, "exit": 5, "throttle": 5,
+         "entry": 6}
 T_TIME_S = 0.04        # seconds of corner time worth reporting
 T_APEX_M = 12.0        # meters of apex-position shift
 
@@ -204,7 +225,7 @@ def _fmt_m(v: float, u: UnitSystem = METRIC) -> str:
 # --------------------------------------------------------------------------
 
 
-T_LINE_M = 1.2         # meters of line difference worth mentioning
+T_LINE_M = 1.5         # meters of line difference worth mentioning (the coach's)
 
 
 def compare_corner(corner: Corner, ref: CornerMetrics, cmp_: CornerMetrics,
@@ -220,10 +241,22 @@ def compare_corner(corner: Corner, ref: CornerMetrics, cmp_: CornerMetrics,
     d_coast = cmp_.coast_time - ref.coast_time
     d_apex = cmp_.s_vmin - ref.s_vmin
 
+    # A run this far off (apex 15 km/h slower, or exit speed 15 km/h either way) is traffic, a lift or a
+    # mistake on that lap, not technique: the coach doesn't coach it, and neither does this.
+    if d_min < -MAX_APEX_KMH or abs(d_exit) > MAX_APEX_KMH:
+        if dt > T_TIME_S:
+            out.append(Insight(
+                name, "odd", _sev(abs(dt)), 0.0,
+                f"{dt:.2f}s lost on a run far off the reference — minimum speed {u.spd_s(cmp_.v_min)} vs "
+                f"{u.spd_s(ref.v_min)}, exit {u.spd_s(cmp_.v_exit_plus)} vs {u.spd_s(ref.v_exit_plus)}",
+                "More than 15 km/h apart at the apex or on exit: traffic, a lift or a mistake on this lap rather "
+                "than technique, so there's no technique point to make here (the LapTimer coach skips it too)."))
+        return out
+
     # --- braking point ----------------------------------------------------
     if ref.s_brake is not None and cmp_.s_brake is not None:
         d_brake = cmp_.s_brake - ref.s_brake
-        if abs(d_brake) > T_BRAKE_M:
+        if T_BRAKE_M < abs(d_brake) <= MAX_DIFF_M:
             if d_brake < 0:
                 out.append(Insight(
                     name, "braking", sev, max(dt, 0.0) * 0.6,
@@ -285,7 +318,7 @@ def compare_corner(corner: Corner, ref: CornerMetrics, cmp_: CornerMetrics,
                "then carried a low speed to the apex.")))
 
     # --- exit -------------------------------------------------------------
-    if abs(d_coast) > T_COAST_S and d_coast > 0:
+    if d_coast >= T_COAST_S and cmp_.coast_time >= COAST_MIN_S:
         out.append(Insight(
             name, "exit", _sev(d_coast * 0.8), d_coast * 0.5,
             f"{d_coast:.2f}s more coasting between brake release and throttle",
@@ -306,6 +339,38 @@ def compare_corner(corner: Corner, ref: CornerMetrics, cmp_: CornerMetrics,
             out.append(Insight(
                 name, "exit", SEV_LOW, 0.0,
                 f"{u.spd_s(d_exit)} up {u.d_s(75)} after the exit", ""))
+
+    # --- the coach's turn-in, approach, power-on and lift checks ---------------
+    if cmp_.s_turnin is not None and ref.s_turnin is not None:
+        d_t = cmp_.s_turnin - ref.s_turnin
+        if T_TURNIN_M < abs(d_t) <= MAX_DIFF_M:
+            out.append(Insight(
+                name, "turnin", _sev(abs(dt) * 0.55), max(dt, 0.0) * 0.55,
+                f"turned in {_fmt_m(d_t, u)} {'later' if d_t > 0 else 'earlier'} than the reference",
+                f"turn-in at {u.d_s(cmp_.s_turnin)} vs {u.d_s(ref.s_turnin)}. "
+                + ("An early turn-in brings the apex early and runs the car wide on exit."
+                   if d_t < 0 else "A late turn-in leaves the car turning hard and slow at the apex.")))
+    if line is not None and np.isfinite(line.approach):
+        d_l = line.approach
+        if T_APPROACH_M <= abs(d_l) <= MAX_APPROACH_M:
+            out.append(Insight(
+                name, "approach", _sev(abs(dt) * 0.5), max(dt, 0.0) * 0.5,
+                f"approached {u.d_abs_s(d_l, 1)} further {'left' if d_l > 0 else 'right'} than the reference",
+                "Measured over the last stretch before the reference's turn-in: "
+                f"move {'right' if d_l > 0 else 'left'} to take the reference's line into the corner."))
+    if (cmp_.s_throttle is not None and ref.s_throttle is not None
+            and T_POWER_M < cmp_.s_throttle - ref.s_throttle <= MAX_DIFF_M):
+        out.append(Insight(
+            name, "throttle", _sev(abs(dt) * 0.5), max(dt, 0.0) * 0.5,
+            f"on the power {_fmt_m(cmp_.s_throttle - ref.s_throttle, u)} later than the reference",
+            f"power on at {u.d_s(cmp_.s_throttle)} vs {u.d_s(ref.s_throttle)}."))
+    if (not ref.has_braking and ref.s_brake is None and ref.min_ax_g > FLAT_G
+            and (cmp_.s_brake is not None or cmp_.min_ax_g < LIFT_G)):
+        out.append(Insight(
+            name, "lift", _sev(abs(dt) * 0.65), max(dt, 0.0) * 0.65,
+            "lifted (or braked) where the reference held the throttle",
+            f"slowed at {abs(cmp_.min_ax_g):.2f} g here; the reference never dropped below "
+            f"{abs(ref.min_ax_g):.2f} g. Steady throttle through."))
 
     # --- line ---------------------------------------------------------------
     # Until now this could only ever say "no clear input difference, probably
@@ -346,6 +411,8 @@ def compare_corner(corner: Corner, ref: CornerMetrics, cmp_: CornerMetrics,
                 "Running wider on exit than the reference — either the entry "
                 "carried too much speed, or the throttle came in early."))
 
+    # the earliest mistake first (the one the coach would say), then the bigger share of the time
+    out.sort(key=lambda i: (PHASE.get(i.kind, 7), -i.time_cost))
     if not out and abs(dt) > T_TIME_S:
         out.append(Insight(
             name, "line", _sev(abs(dt)), max(dt, 0.0),
@@ -374,7 +441,11 @@ def corner_line(corner: Corner, offset: np.ndarray, reference: LapTrack,
     i0 = reference.idx(corner.s_start)
     i1 = max(reference.idx(corner.s_end), i0 + 1)
     span = np.abs(offset[i0:i1 + 1])
+    anchor = ref_m.s_turnin if ref_m.s_turnin is not None else corner.s_start
+    sel = (reference.s >= anchor - 40.0) & (reference.s <= anchor - 5.0)
+    approach = float(np.mean(offset[sel])) if np.count_nonzero(sel) >= 5 else float("nan")
     return LineDeviation(
+        approach=approach,
         at_turnin=at(ref_m.s_turnin),
         at_apex=at(ref_m.s_vmin),
         at_exit=at(corner.s_end),
@@ -515,7 +586,7 @@ def absolute_insights(lap: LapTrack, corners: Sequence[Corner],
 
     for c, m in zip(corners, metrics):
         # 1. dead time between brake release and throttle
-        if m.has_braking and m.coast_time > 0.30:
+        if m.coast_time >= COAST_MIN_S:       # (the coach's floor for coasting worth a word)
             cost = (m.coast_time - 0.10) * 0.45
             out.append(Insight(
                 c.name, "exit", _sev(cost), cost,

@@ -92,6 +92,8 @@ class CornerMetrics:
     trail_brake_dist: float         # meters of braking while above 0.4 g lateral
     # timing
     t_window: float                 # seconds across the corner analysis window
+    # the LapTimer coach's extra measure (lapanalysis/coach.py), so Genie and the dash agree
+    min_ax_g: float = 0.0           # hardest slowing from 25 m before the corner to 25 m after it (a lift)
 
     def as_row(self) -> dict:
         f = lambda v: None if v is None else round(float(v), 2)
@@ -283,6 +285,12 @@ def _split_double_apex(absk: np.ndarray, s_seg: np.ndarray, offset: int,
 # --------------------------------------------------------------------------
 
 DECEL_THR = -0.18      # g, below this we call it braking
+# the LapTimer coach's throttle and coasting rules (lapanalysis/coach.py, the dash's Coach.js)
+COACH_ACC_THR = 0.08   # g, the power is on (no throttle channel)
+COAST_LO, COAST_HI = -0.16, -0.04   # g, rolling: neither braking nor driving
+POWER_HOLD_S = 0.12    # s the power must stay on (4 samples at 25 Hz)
+COAST_MIN_S = 0.3      # s, shorter rolling stretches aren't coasting
+TURNIN_MIN_RAD = 8 * np.pi / 180
 ACCEL_THR = 0.10       # g, above this we call it on-power
 TRAIL_LAT_THR = 0.40   # g lateral, above this we're meaningfully turning
 
@@ -368,43 +376,65 @@ def corner_metrics(lap: LapTrack, corner: Corner,
     has_braking = peak_decel < -0.35
 
     # ---- turn-in ----------------------------------------------------------
+    # As the LapTimer coach measures it: where the car has turned 15 % of the corner's heading change (at
+    # least 8 deg), counted from 40 m before the corner; heading from the position 8 m or more back, so GPS
+    # jitter stays out. Corners turning under 20 deg fall back to the curvature threshold.
+    s_turnin_h = _turn_in_heading(lap, corner)
     k_thr = max(turnin_frac * abs(corner.peak_curv), 1.0 / 500.0)
     sign = np.sign(corner.peak_curv)
     scan_from = i_brake if i_brake is not None else max(i_win0, i_c0 - int(80 / lap.ds))
     seg = lap.curv[scan_from:i_geo + 1] * sign
     hits = np.flatnonzero(seg >= k_thr)
-    if hits.size:
+    if s_turnin_h is not None:
+        i_turnin = lap.idx(s_turnin_h)
+    elif hits.size:
         i_turnin = scan_from + int(hits[0])
     else:
         i_turnin = i_c0
     s_turnin = float(s[i_turnin])
     v_turnin = float(v[i_turnin] * 3.6)
 
-    # ---- throttle-on ------------------------------------------------------
+    # ---- throttle-on and coasting (as the LapTimer coach measures them) -----
+    # From the end of braking (or 25 m before the corner) to 25 m after it: the power is on where the
+    # throttle reaches 50 % (when the log has a throttle channel that moves) or the car accelerates at
+    # +0.08 g or more, held for 0.12 s; coasting is the time before that spent rolling (throttle under 5 %,
+    # or -0.16 .. -0.04 g: neither braking nor driving), counting only stretches of 0.3 s or more.
+    i_lo = max(i_win0, lap.idx(corner.s_start - 25.0))
+    i_hi = min(len(s) - 1, lap.idx(corner.s_end + 25.0))
     thr_ch = lap.extras.get("throttle")
+    thr_ok = thr_ch is not None and np.isfinite(thr_ch).any() and float(np.nanmax(thr_ch)) >= 20.0
+    i_from = i_release + 1 if (i_release is not None and i_release >= i_lo) else i_lo
+    on = (thr_ch >= 50.0) if thr_ok else (ax >= COACH_ACC_THR)
+    rolling = ((thr_ch < 5.0) & (ax > DECEL_THR)) if thr_ok else ((ax > COAST_LO) & (ax < COAST_HI))
     i_thr = None
-    scan_hi = min(len(s) - 1, i_c1 + int(round(90.0 / lap.ds)))
-    if thr_ch is not None:
-        span = thr_ch[i_vmin:scan_hi + 1]
-        if span.size:
-            lvl = 15.0 if float(np.nanmax(thr_ch)) > 5.0 else 0.15
-            hits = np.flatnonzero(span > lvl)
-            if hits.size:
-                i_thr = i_vmin + int(hits[0])
-    if i_thr is None:
-        span = ax[i_vmin:scan_hi + 1]
-        hits = np.flatnonzero(span > ACCEL_THR)
-        if hits.size:
-            i_thr = i_vmin + int(hits[0])
+    j = i_from
+    while j <= i_hi and i_thr is None:
+        if on[j]:
+            k = j
+            while k + 1 <= i_hi and on[k + 1]:
+                k += 1
+            if lap.t[k] - lap.t[j] >= POWER_HOLD_S:
+                i_thr = j
+            j = k + 1
+        else:
+            j += 1
     s_throttle = float(s[i_thr]) if i_thr is not None else None
-
-    # ---- coast gap (brake released, not yet on power) ---------------------
-    # Only meaningful where the driver actually braked; a fast kink taken flat
-    # would otherwise report a huge phantom "coast" between two noise events.
+    end = i_thr if i_thr is not None else i_hi
     coast_dist = coast_time = 0.0
-    if has_braking and i_release is not None and i_thr is not None and i_thr > i_release:
-        coast_dist = float(s[i_thr] - s[i_release])
-        coast_time = float(lap.t[i_thr] - lap.t[i_release])
+    j = i_from
+    while j < end:
+        if rolling[j]:
+            k = j
+            while k + 1 < end and rolling[k + 1]:
+                k += 1
+            dur = float(lap.t[k + 1] - lap.t[j])
+            if dur >= COAST_MIN_S:
+                coast_time += dur
+                coast_dist += float(s[k + 1] - s[j])
+            j = k + 1
+        else:
+            j += 1
+    min_ax = float(np.min(ax[i_lo:i_hi + 1])) if i_hi >= i_lo else 0.0
 
     # ---- grip usage -------------------------------------------------------
     peak_lat = float(np.max(np.abs(ay[i_c0:i_c1 + 1]))) if i_c1 > i_c0 else 0.0
@@ -444,8 +474,29 @@ def corner_metrics(lap: LapTrack, corner: Corner,
         v_exit=v_exit,
         v_exit_plus=v_exit_plus,
         trail_brake_dist=trail,
+        min_ax_g=min(0.0, min_ax),
         t_window=lap.window_time(corner.s_win_start, corner.s_win_end),
     )
+
+
+def _turn_in_heading(lap: LapTrack, corner: Corner) -> Optional[float]:
+    """The coach's turn-in: where the heading (from the position 8 m or more back) has turned 15 % of the
+    corner's total (at least 8 deg), from 40 m before the corner to its end. None under 20 deg of turn."""
+    i0 = lap.idx(corner.s_start - 40.0)
+    i1 = lap.idx(corner.s_end)
+    if i1 - i0 < 3:
+        return None
+    x, y = lap.x, lap.y
+    back = max(1, int(np.ceil(8.0 / max(lap.ds, 1e-6))))
+    a = np.arange(i0, i1 + 1)
+    b = np.maximum(a - back, 0)
+    h = np.unwrap(np.arctan2(y[a] - y[b], x[a] - x[b]))
+    tot = float(h[-1] - h[0])
+    if abs(tot) < 0.35:
+        return None
+    th = max(TURNIN_MIN_RAD, 0.15 * abs(tot))
+    hit = np.flatnonzero(np.sign(tot) * (h - h[0]) >= th)
+    return float(lap.s[a[hit[0]]]) if hit.size else None
 
 
 def analyse_lap(lap: LapTrack, corners: Sequence[Corner]) -> List[CornerMetrics]:
