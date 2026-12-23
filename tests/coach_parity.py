@@ -49,6 +49,22 @@ if synth:
             off = side if s0 <= frac <= s1 else 0.0
             out.append([x - dy / dl * off, y + dx / dl * off, t_acc, v / f, max(-1, t + rnd.uniform(-8, 8)) if t >= 0 else -1])
         laps.append({"n": 1000 + k, "valid": True, "active": True, "ms": t_acc, "fixes": out})
+stops = int(os.environ.get("STOP_LAPS", "0"))
+if stops:
+    # laps with a stop in them (v3.24: fixes under 3 km/h aren't collected, a corner stopped in for 3 s isn't
+    # measured, a lap stopped 10 s in all isn't learned from): stopped mid-lap for 2 s, 5 s and 14 s in turn
+    base = [l for l in laps if l["valid"]]
+    for k in range(stops):
+        b = base[k % len(base)]
+        hold = (2000, 5000, 14000)[k % 3]
+        n = len(b["fixes"])
+        at = int(n * (0.12 + 0.25 * (k % 3)))
+        out = [list(f) for f in b["fixes"][:at]]
+        x, y, ms, v, t = b["fixes"][at]
+        for j in range(int(hold / 40)):
+            out.append([x, y, ms + j * 40, 0.0, 0 if t >= 0 else -1])
+        out += [[f[0], f[1], f[2] + hold, f[3], f[4]] for f in b["fixes"][at:]]
+        laps.append({"n": 2000 + k, "valid": True, "active": True, "ms": b["ms"] + hold, "fixes": out})
 R = {"refMs": ref.lap_time * 1000, "trace": trace, "laps": laps, "mode": mode, "imperial": imperial}
 fd, path = tempfile.mkstemp(suffix=".json")
 with os.fdopen(fd, "w") as fh:
@@ -75,6 +91,8 @@ for lap in laps:
     l["focus"] = res["focus"]
     l["opt"] = round(res["optimalMs"], 3) if res["optimalMs"] > 0 else -1
     l["tips"] = [[c["n"], c["pending"]] for c in co.corners if c["pending"]]
+    l["notes"] = res.get("notes") or []
+    l["loss"] = [[x["n"], x["ms"]] for x in res.get("loss") or []]
     py["laps"].append(l)
 py["summary"] = co.summary() if co.ready() else []
 py["ready"], py["laps_watched"] = co.ready(), co.laps
@@ -84,12 +102,13 @@ for key in ("corners", "summary", "ready", "laps_watched"):
         bad += 1
         print(f"DIFF {key}:\n  js {js[key]}\n  py {py[key]}")
 for a, b in zip(js["laps"], py["laps"]):
-    for key in ("said", "focus", "opt", "tips"):
-        if a[key] != b[key] and not (key == "opt" and abs(a[key] - b[key]) < 0.01):
+    for key in ("said", "focus", "opt", "tips", "notes", "loss"):
+        if a.get(key, []) != b.get(key, []) and not (key == "opt" and abs(a[key] - b[key]) < 0.01):
             bad += 1
             print(f"DIFF lap {a['n']} {key}:\n  js {a[key]}\n  py {b[key]}")
 print(f"{len(js['corners'])} corners, {len(js['laps'])} laps, mode {mode}, {'imperial' if imperial else 'metric'}: "
       + ("IDENTICAL" if not bad else f"{bad} difference(s)"))
 for l in py["laps"]:
-    print(f"  lap {l['n']}: said {l['said']}  focus {l['focus']}  next {l['tips']}")
+    print(f"  lap {l['n']}: said {l['said']}  focus {l['focus']}  next {l['tips']}"
+          + (f"  notes {l['notes']}" if l["notes"] else ""))
 print("  summary:", py["summary"])

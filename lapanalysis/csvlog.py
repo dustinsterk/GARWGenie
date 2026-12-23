@@ -365,9 +365,89 @@ def read_log_text(path: str) -> Tuple[str, str]:
         return raw.decode("latin-1"), "latin-1"
 
 
+_PART_RE = re.compile(r"^(.*)_part(\d+)$", re.I)
+
+
+def session_parts(path: str) -> List[str]:
+    """A LapTimer session log and its continuation files, in order: `<log>.csv`, `<log>_part2.csv`, … The dash
+    starts a new part when the stick it was logging to goes away mid-session (the first part stays on the stick
+    under the plain name). Opening any part gives the whole session; a part whose first file is missing starts
+    from the earliest one there."""
+    folder = os.path.dirname(os.path.abspath(path))
+    stem, ext = os.path.splitext(os.path.basename(path))
+    m = _PART_RE.match(stem)
+    base_stem = m.group(1) if m else stem
+    parts: List[Tuple[int, str]] = []
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return [path]
+    for f in names:
+        st, ex = os.path.splitext(f)
+        if ex.lower() != ext.lower():
+            continue
+        if st == base_stem:
+            parts.append((1, os.path.join(folder, f)))
+        else:
+            mm = _PART_RE.match(st)
+            if mm and mm.group(1) == base_stem:
+                parts.append((int(mm.group(2)), os.path.join(folder, f)))
+    parts.sort()
+    out = [p for _n, p in parts if os.path.isfile(p) and os.path.getsize(p) > 0]
+    return out or [path]
+
+
+def _first_field(line: str) -> Optional[float]:
+    try:
+        return float(re.split(r"[,;\t]", line.strip(), 1)[0])
+    except ValueError:
+        return None
+
+
+def _join_parts(paths: List[str]) -> Tuple[str, str]:
+    """The text of a session's parts run together: each later part's column-header line dropped, and its rows'
+    times moved on if its clock started again (normally it carries straight on)."""
+    text, encoding = read_log_text(paths[0])
+    for p in paths[1:]:
+        t2, _enc = read_log_text(p)
+        lines = t2.split("\n")
+        last_t = None
+        for ln in reversed(text.split("\n")):
+            if ln.strip() and not ln.lstrip().startswith("#"):
+                last_t = _first_field(ln)
+                if last_t is not None:
+                    break
+        out, shift, seen_header = [], 0.0, False
+        for ln in lines:
+            st = ln.strip()
+            if not st or st.startswith("#"):
+                out.append(ln)
+                continue
+            tv = _first_field(st)
+            if tv is None:
+                if not seen_header:              # this part's column header: the first part's stands
+                    seen_header = True
+                    continue
+                out.append(ln)
+                continue
+            if not out or all(not o.strip() or o.lstrip().startswith("#") for o in out):
+                if last_t is not None and tv < last_t:
+                    shift = last_t - tv + 0.04   # a part whose clock restarted: carry on from the last row
+            if shift:
+                head, sep, rest = ln.partition(re.search(r"[,;\t]", ln).group(0)) if re.search(r"[,;\t]", ln) \
+                    else (ln, "", "")
+                ln = f"{tv + shift:.3f}{sep}{rest}"
+            out.append(ln)
+        text = text.rstrip("\n") + "\n" + "\n".join(out)
+    return text, encoding
+
+
 def parse_csv(path: str, delimiter: Optional[str] = None) -> VboFile:
-    """Read a CSV data log into the same structure as a .vbo."""
-    text, encoding = read_log_text(path)
+    """Read a CSV data log into the same structure as a .vbo. A LapTimer session split into parts
+    (`…_part2.csv`, …) is read whole, whichever part is opened."""
+    parts = session_parts(path)
+    path = parts[0]
+    text, encoding = _join_parts(parts) if len(parts) > 1 else read_log_text(path)
     if not text.strip():
         raise CsvFormatError(
             "the file is empty (0 bytes). The LapTimer empties a log's old copy when it moves the session (it "
@@ -592,6 +672,7 @@ def parse_csv(path: str, delimiter: Optional[str] = None) -> VboFile:
     vbo.dash_health = dash_health(comments)
     vbo.dash_comments = comments          # the dash's own '#' notes, in order (the coach's among them)
     vbo.dash_comment_at = comment_at      # (time of the row before, time of the row after) for each note
+    vbo.dash_accel_runs = log_accel_runs(comments)
     if dash_version:
         jumps = np.diff(vbo.channels["t"])
         weeks = int(np.count_nonzero(jumps > 500000.0))
@@ -610,7 +691,29 @@ def parse_csv(path: str, delimiter: Optional[str] = None) -> VboFile:
             notes.append(f"dash diagnostics read from {os.path.basename(diag)}")
     if track_name:
         vbo.track_name = track_name
-    summary = find_summary(path)
+    if len(parts) > 1:
+        notes.append(f"session in {len(parts)} parts, read as one: "
+                     + ", ".join(os.path.basename(p) for p in parts))
+    # LapTimer 3.24+: the session's own '# session …' and '# lap N: …' lines replace the summary and _sbest.txt
+    sess = session_header(comments)
+    vbo.session_fields = sess
+    if sess:
+        if not vbo.track_name and sess.get("track"):
+            vbo.track_name = sess["track"]
+        vbo.gps_type = (sess.get("gps") or "").lower()
+    if not vbo.track_name:                 # an acceleration log names its track only on its '# accel run' lines
+        vbo.track_name = next((f.get("track") for _n, f in sorted(vbo.dash_accel_runs.items())
+                               if (f.get("track") or "").strip()), "") or ""
+    log_laps = log_lap_rows(comments)
+    summary = None if log_laps else find_summary(path)
+    if log_laps:
+        vbo.lap_summary = log_laps
+        vbo.summary_path = path
+        notes.append(f"lap results read from the log's own '# lap' lines ({len(log_laps)} lap"
+                     f"{'s' if len(log_laps) != 1 else ''})")
+        best = [n for n in sorted(log_laps) if log_laps[n].get("best")]
+        if best and log_laps[best[-1]].get("time"):
+            vbo.dash_session_best = {"time": log_laps[best[-1]]["time"], "lap": best[-1], "source": "log"}
     if summary:
         try:
             vbo.lap_summary = read_summary(summary)
@@ -622,7 +725,7 @@ def parse_csv(path: str, delimiter: Optional[str] = None) -> VboFile:
         if not vbo.track_name:
             vbo.track_name = summary_track_name(summary) or ""
         vbo.gps_type = summary_header_fields(summary).get("gps", "").lower()
-    sbest = find_session_best(path)
+    sbest = None if vbo.dash_session_best else find_session_best(path)
     if sbest:
         try:
             vbo.dash_session_best = read_best_file(sbest)
@@ -855,6 +958,77 @@ def read_summary(path: str) -> Dict[int, dict]:
             "pit": flag(r, c_pit), "valid": flag(r, c_valid), "best": flag(r, c_best),
             "sectors": [parse_duration(r[i], ms) if i < len(r) else None for _n, i, ms in secs],
         }
+    return out
+
+
+def parse_kv(text: str) -> Dict[str, str]:
+    """'key=value, key=value, …' → {key: value} (keys lower-cased). A value runs to the next ', key=' so a
+    track name with a comma in it survives; an empty value stays ''."""
+    out: Dict[str, str] = {}
+    ms = list(re.finditer(r"(?:^|,)\s*(\w+)=", text))
+    for i, m in enumerate(ms):
+        end = ms[i + 1].start() if i + 1 < len(ms) else len(text)
+        out[m.group(1).lower()] = text[m.end():end].strip().rstrip("\x1e").strip()
+    return out
+
+
+def session_header(comments: Sequence[str]) -> Dict[str, str]:
+    """The fields of a LapTimer 3.24+ log's '# session S0011: track=…, country=…, sectors=…, gps=…, delta=…,
+    gps_time=…, dash=v3.24' line (under the version line), with 'session': 'S0011'; {} without one. Older
+    logs keep these on the first line of their _summary.csv (summary_header_fields)."""
+    for c in comments:
+        m = re.match(r"^session\s+(S\d+)\s*:\s*(.*)$", c, re.I)
+        if m:
+            out = parse_kv(m.group(2))
+            out["session"] = m.group(1)
+            return out
+    return {}
+
+
+def _ms_to_s(v: str) -> Optional[float]:
+    try:
+        return float(v) / 1000.0 if v.strip() != "" else None
+    except ValueError:
+        return None
+
+
+def log_lap_rows(comments: Sequence[str]) -> Dict[int, dict]:
+    """{dash lap number: row} from a LapTimer 3.24+ log's own '# lap N: time_ms=…, s1_ms=…, pit=, valid=, best=,
+    tag=, pit_ms=, top_kmh=, …' lines — the same rows read_summary gives from an older _summary.csv (time,
+    tag, pit, valid, best, sectors), plus 'fields' with everything the line said. Lines for the same lap are
+    merged, later values winning (a pit time arrives in a later '# lap 6: pit_ms=…'). {} without any."""
+    merged: Dict[int, Dict[str, str]] = {}
+    for c in comments:
+        m = re.match(r"^lap\s+(\d+)\s*:\s*(.*)$", c, re.I)
+        if not m or "=" not in m.group(2):
+            continue
+        merged.setdefault(int(m.group(1)), {}).update(parse_kv(m.group(2)))
+
+    def flag(f: Dict[str, str], k: str) -> Optional[bool]:
+        v = (f.get(k) or "").strip().lower()
+        return None if v == "" else v in ("1", "true", "yes", "y")
+    out: Dict[int, dict] = {}
+    for n, f in merged.items():
+        secs = sorted((int(mm.group(1)), k) for k in f for mm in [re.match(r"^s(\d+)_ms$", k)] if mm)
+        out[n] = {
+            "time": _ms_to_s(f.get("time_ms", "")),
+            "tag": (f.get("tag") or "").strip().upper(),
+            "pit": flag(f, "pit"), "valid": flag(f, "valid"), "best": flag(f, "best"),
+            "sectors": [_ms_to_s(f[k]) for _i, k in secs],
+            "fields": dict(f),
+        }
+    return out
+
+
+def log_accel_runs(comments: Sequence[str]) -> Dict[int, Dict[str, str]]:
+    """{run: fields} from the '# accel run N: 0_60mph_s=…, quarter_s=…, …' lines of a LapTimer 3.24+
+    acceleration log (accel_<date>_<time>.csv) — the dash's own figures, under accel_runs.csv's old column
+    names. Later lines for the same run win."""
+    out: Dict[int, Dict[str, str]] = {}
+    for c in comments:
+        m = re.match(r"^accel run\s+(\d+)\s*:\s*(.*)$", c, re.I)
+        if m:
+            out.setdefault(int(m.group(1)), {}).update(parse_kv(m.group(2)))
     return out
 
 

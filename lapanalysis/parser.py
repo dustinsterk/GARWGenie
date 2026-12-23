@@ -111,6 +111,10 @@ class VboFile:
     #: GARW LapTimer: the session best the dash saved next to the log (<log>_sbest.txt), csvlog.read_best_file;
     #: {} when there is none
     dash_session_best: Dict[str, object] = field(default_factory=dict)
+    #: GARW LapTimer 3.24+: the log's '# session S0011: track=…, gps=…, …' fields (csvlog.session_header)
+    session_fields: Dict[str, str] = field(default_factory=dict)
+    #: GARW LapTimer 3.24+ acceleration log: {run: the dash's own figures} (csvlog.log_accel_runs)
+    dash_accel_runs: Dict[int, Dict[str, str]] = field(default_factory=dict)
     #: GARW LapTimer: [(level 'warn' | 'note', text)] from its diagnostic '#' lines (csvlog.dash_health)
     dash_health: List[Tuple[str, str]] = field(default_factory=list)
     sample_rate: float = 0.0

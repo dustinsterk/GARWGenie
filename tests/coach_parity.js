@@ -18,6 +18,7 @@ for (const lap of R.laps) {
     const res = co.endLap(lap.valid, lap.ms);
     l.focus = res.focus; l.opt = res.optimalMs > 0 ? +res.optimalMs.toFixed(3) : -1;
     l.tips = co.corners.filter(c => c.pending).map(c => [c.n, c.pending]);
+    l.notes = res.notes || []; l.loss = (res.loss || []).map(x => [x.n, x.ms]);
     out.laps.push(l);
 }
 out.summary = co.ready() ? co.summary() : [];

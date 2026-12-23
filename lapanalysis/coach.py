@@ -38,6 +38,10 @@ TURNIN_RAD = 8 * math.pi / 180
 T_LINE_M = 1.5
 MAX_LINE_M = 8.0
 T_TURNIN_M = 8.0
+STOP_KMH = 3.0                # km/h: below this the car is stopped: its fixes aren't collected (v3.24)
+STOP_CORNER_MS = 3000         # stopped this long inside a corner: that corner isn't measured this lap
+STOP_LAP_MS = 10000           # stopped this long in all during a lap: the lap isn't learned from
+MAX_SAMPLES = 1500            # fixes kept for one corner at most
 T_POWER_M = 10.0
 T_COAST_S = 0.4
 ACC_THR, COAST_LO, COAST_HI = 0.08, -0.16, -0.04
@@ -364,8 +368,11 @@ def _median(vals):
 
 # -------------------------------------------------------------- the coach
 class Coach:
-    def __init__(self, min_loss_ms: float = 100, imperial: bool = False):
+    def __init__(self, min_loss_ms: float = 100, imperial: bool = False, wait_laps: int = 0):
         self.minLossMs = min_loss_ms
+        #: laps watched first (WAIT_LAPS; the dash sets 1 on a point-to-point course, coachP2p: few runs a day)
+        self.waitLaps = wait_laps
+        self.stopMs = 0.0
         self.imperial = imperial
         self.mode = "coach"
         self.trace = None
@@ -501,10 +508,11 @@ class Coach:
         self.miss = 0
         self.prevS = -1
         self.prevT = 0
+        self.stopMs = 0.0
         self.cur = []
         for c in self.corners:
             self.cur.append({"s": [], "t": [], "v": [], "x": [], "y": [], "thr": [], "lat": [], "t0": NAN, "t1": NAN,
-                             "run": None})
+                             "run": None, "stopMs": 0.0, "off": False})
             c["coached"] = False
             c["saidTip"] = ""
             c["saidAt"] = -1
@@ -525,11 +533,14 @@ class Coach:
                     break
         return early
 
+    def wait(self) -> int:
+        return self.waitLaps if self.waitLaps > 0 else WAIT_LAPS
+
     def ready(self) -> bool:
-        return self.laps >= WAIT_LAPS and (not self.carried or self.sessionLaps >= 1)
+        return self.laps >= self.wait() and (not self.carried or self.sessionLaps >= 1)
 
     def laps_to_watch(self) -> int:
-        return max(0, 1 - self.sessionLaps) if self.carried else max(0, WAIT_LAPS - self.laps)
+        return max(0, 1 - self.sessionLaps) if self.carried else max(0, self.wait() - self.laps)
 
     def update(self, x, y, lap_ms, v_kmh, thr) -> str:
         if not self.lapActive or not (v_kmh >= 0):
@@ -540,6 +551,11 @@ class Coach:
         if self.prevS >= 0 and s_ref + 50 < self.prevS:
             return ""
         ps, pt = self.prevS, self.prevT
+        # stopped (traffic, a sign, the paddock): no fixes collected; a corner stopped in for STOP_CORNER_MS
+        # isn't measured this lap, and a lap stopped STOP_LAP_MS in all isn't learned from
+        stopped = v_kmh < STOP_KMH
+        dt_stop = lap_ms - pt if (stopped and pt > 0 and lap_ms > pt) else 0
+        self.stopMs = (self.stopMs or 0) + dt_stop
         self.prevS = max(self.prevS, s_ref)
         self.prevT = lap_ms
         out = ""
@@ -552,6 +568,17 @@ class Coach:
                 q["t0"] = _cross(ps, pt, s_ref, lap_ms, c["winStart"])
             if _isnan(q["t1"]) and s_ref >= c["winEnd"]:
                 q["t1"] = _cross(ps, pt, s_ref, lap_ms, c["winEnd"])
+            if s_ref <= s_cue + 5:
+                q["stopMs"] += dt_stop
+                if q["stopMs"] >= STOP_CORNER_MS or len(q["s"]) >= MAX_SAMPLES:
+                    q["off"] = True
+            if q["off"]:
+                if q["s"]:
+                    for key in ("s", "t", "v", "x", "y", "thr", "lat"):
+                        q[key] = []
+                continue
+            if stopped and q["s"]:
+                continue
             if len(q["s"]) == 0 or s_ref <= s_cue + 5:
                 q["s"].append(s_ref)
                 q["t"].append(lap_ms)
@@ -587,7 +614,7 @@ class Coach:
 
     def run_of(self, idx) -> Optional[dict]:
         c, q = self.corners[idx], self.cur[idx]
-        if len(q["s"]) < 8 or _isnan(q["t0"]) or _isnan(q["t1"]):
+        if q.get("off") or len(q["s"]) < 8 or _isnan(q["t0"]) or _isnan(q["t1"]):
             return None
         m = metrics_of(c, q["s"], q["t"], q["v"], decel(q["t"], q["v"], 4), q["x"], q["y"], q["thr"], q["lat"])
         return {"wt": q["t1"] - q["t0"], "m": m} if m else None
@@ -610,10 +637,13 @@ class Coach:
         return bool(c["coached"] and ll >= 80 and (ll - loss >= 80 or loss < 50))
 
     def end_lap(self, valid: bool, lap_ms: float) -> dict:
-        res = {"focus": [], "notes": []}
+        res = {"focus": [], "notes": [], "loss": []}
         if not self.corners:
             return res
         cs = self.corners
+        if self.stopMs >= STOP_LAP_MS:                     # an odd lap
+            valid = False
+            res["notes"].append(f"stopped {_round_js(self.stopMs / 1000)} s: not learned from")
         if valid and self.cur:
             anyrun = False
             for i, c in enumerate(cs):
@@ -622,6 +652,8 @@ class Coach:
                     continue
                 anyrun = True
                 c["lastLoss"] = run["wt"] - c["target"]["wt"] if c["target"] else NAN
+                if math.isfinite(c["lastLoss"]):
+                    res["loss"].append({"n": c["n"], "ms": _round_js(c["lastLoss"])})
                 c["hist"].append(run)
                 if len(c["hist"]) > 6:
                     c["hist"].pop(0)
@@ -849,6 +881,7 @@ class CoachLap:
     #: (its instruction for it, as if it were a focus corner), for the corners where it has something to say
     verdicts: Dict[int, tuple] = field(default_factory=dict)
     optimal_ms: float = -1
+    notes: List[str] = field(default_factory=list)            # the coach's own end-of-lap notes ('stopped 14 s: …')
 
 
 @dataclass
@@ -907,12 +940,14 @@ def logged_coach(session) -> dict:
     'session' | 'import' | 'carried', 'imperial': spoke feet / mph, 'advanced': spoke numbers}. Empty
     when the log has none."""
     lines = [c for c in (getattr(session.vbo, "dash_comments", None) or []) if c.lower().startswith("coach")]
-    out = {"lines": lines, "ref_ms": None, "ref_kind": None, "imperial": None, "advanced": None}
+    out = {"lines": lines, "ref_ms": None, "ref_kind": None, "imperial": None, "advanced": None, "watching": None}
     for ln in lines:
         m = re.search(r"corners on the reference \((\d+):(\d+(?:\.\d+)?), (\w+)\)", ln)
         if m:
             out["ref_ms"] = (int(m.group(1)) * 60 + float(m.group(2))) * 1000
             out["ref_kind"] = m.group(3)
+            w = re.search(r"watching (\d+) (?:laps?|runs?)\b", ln)
+            out["watching"] = int(w.group(1)) if w else None
         elif "carried over" in ln:
             out["ref_kind"] = "carried"
         if re.search(r"\d+ (feet|mph)\b", ln):
@@ -937,6 +972,20 @@ def logged_by_lap(session) -> Dict[int, Dict[str, List[str]]]:
     for text, (tp, tn) in zip(notes, at):
         if not text.lower().startswith("coach"):
             continue
+        # notes that name their lap (LapTimer 3.24+): 'coach lap 6: T1 +0.21, …; +0.21 s vs targets' and
+        # 'coach: lap 6 stopped … s: not learned from' go with that lap, at its end
+        m = re.match(r"^coach lap (\d+):\s*(.*)$", text, re.I) or \
+            re.match(r"^coach:\s*(?:lap (\d+) )(stopped.*)$", text, re.I)
+        if m:
+            num = int(m.group(1))
+            lap = next((l for l in session.laps if (l.dash_number or l.number) == num), None)
+            body = m.group(2) if text.lower().startswith("coach lap") else f"lap {num} {m.group(2)}"
+            out.setdefault(lap.number if lap else num, {"during": [], "after": []})["after"].append(
+                body)
+            continue
+        if text.lower().startswith("coach summary"):
+            out.setdefault(-1, {"during": [], "after": []})["after"].append(re.sub(r"^coach summary:\s*", "", text))
+            continue
         text = re.sub(r"^coach( focus)?:\s*", lambda m: "Focus: " if m.group(1) else "", text, flags=re.I)
         key, part = 0, "after"
         if tp is not None:
@@ -951,7 +1000,7 @@ def logged_by_lap(session) -> Dict[int, Dict[str, List[str]]]:
         out.setdefault(key, {"during": [], "after": []})[part].append(text)
     # a tip at the line ('Turn 1, brake earlier' right after crossing it) is the first thing said on the next
     # lap: the dash logs it before that lap's first row, so it lands among the previous lap's end notes
-    for key in sorted(out):
+    for key in sorted(k for k in out if k >= 0):
         early = [t for t in out[key]["after"] if re.match(r"Turn \d+,", t)]
         if early:
             out[key]["after"] = [t for t in out[key]["after"] if t not in early]
@@ -1089,7 +1138,7 @@ def coach_session(session, reference_number: Optional[int] = None, mode: Optiona
     first watched lap), coaching starts once 3 laps are watched, and after each lap it picks its focus
     corners and what to say before each of them next time. Returns None for a session it can't coach
     (straight-line runs, point-to-point, no usable reference)."""
-    if getattr(session, "mode", "laps") != "laps" or not session.laps:
+    if getattr(session, "mode", "laps") not in ("laps", "p2p") or not session.laps:
         return None
     # A log the dash coached says which lap it built the corners on: use that one (and coach only the laps
     # after it, as the dash did), so the replay gives the dash's own advice. Else the given / best lap.
@@ -1126,7 +1175,14 @@ def coach_session(session, reference_number: Optional[int] = None, mode: Optiona
             trace.append(ends[1])
     if not (best and best.get("exact")):          # the coach's own saved trace is already what it built from
         trace = cap_trace(thin_trace(trace, REF_MIN_DT_MS), REF_MAX_PTS)
-    co = Coach(min_loss_ms=min_loss_ms, imperial=imperial)
+    # laps watched before it speaks: 3, or what the dash said it was waiting for (1 on a point-to-point course
+    # with coachP2p). "watching N laps" is said after the reference counted as the first when it was driven here.
+    wait = 0
+    if getattr(session, "mode", "laps") == "p2p":
+        wait = 1                                  # the dash's waitLaps on a point-to-point course
+    elif logged.get("watching") is not None:
+        wait = logged["watching"] + (1 if (from_log is not None or logged.get("ref_kind") == "session") else 0)
+    co = Coach(min_loss_ms=min_loss_ms, imperial=imperial, wait_laps=max(0, wait))
     ref_ms = best["ms"] if best else ref_lap.lap_time * 1000
     if not co.build({"timeMs": ref_ms, "trace": trace}, True):
         return None
@@ -1169,6 +1225,7 @@ def coach_session(session, reference_number: Optional[int] = None, mode: Optiona
         res = co.end_lap(valid, lap.lap_time * 1000)
         cl.focus = list(res.get("focus") or [])
         cl.optimal_ms = res.get("optimalMs", -1)
+        cl.notes = list(res.get("notes") or [])
         if valid and cl.optimal_ms > 0 and (best_opt < 0 or cl.optimal_ms < best_opt):
             best_opt = cl.optimal_ms
         cl.next_tips = {c["n"]: c["pending"] for c in co.corners if c["pending"]}

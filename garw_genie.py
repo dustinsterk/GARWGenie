@@ -110,7 +110,7 @@ except Exception as _e:  # pragma: no cover — not just ImportError: a broken d
     PARAMIKO_ERROR = f"{type(_e).__name__}: {_e}"
 
 APP_NAME = "GARW Genie"
-APP_VERSION = "6.3.4"
+APP_VERSION = "6.3.5"
 
 TARGET_SSID = "GARW"
 WIFI_PASSWORD = "garwicxX"      # the unit's own hotspot; editable in the header
@@ -3021,7 +3021,54 @@ class IC7Device:
 
     # The LapTimer can't delete files: when it moves a session from the unit to the USB stick it empties the
     # old copy instead. Those 0-byte leftovers in /opt/IC7/laptimerdata are safe to remove.
-    LAPDATA_EMPTY_JUNK = re.compile(r"^(sessions/)?S\d{4,}_[^/]*(\.csv|_sbest\.txt|\.bak)$")   # S0007_…csv / _summary.csv / _sbest.txt / .bak
+    LAPDATA_EMPTY_JUNK = re.compile(r"^(sessions/)?(S\d{4,}|accel)_[^/]*(\.csv|_sbest\.txt|\.bak)$")   # S0007_…csv (+ _partN) / _summary.csv / _sbest.txt / .bak / accel_….csv
+
+    #: Files LapTimer 3.24+ no longer writes (its session counter moved to sessionNo= in laptimer_config.txt,
+    #: lap results into the logs, and it keeps no .bak copies). Offered for tidying up only when the dash on the
+    #: unit is 3.24 or later — an older one still uses index.txt and the rest.
+    LAPDATA_OBSOLETE = re.compile(r"^(index\.txt|probe\.txt|racebox_mac_address\.txt|[^/]*_summary\.csv\.bak|"
+                                  r"best_[^/]*\.txt\.bak|coach_[^/]*\.bak|unit_logs[^/]*\.bak)$", re.I)
+
+    def laptimer_uses_session_no(self) -> bool:
+        """The LapTimer on the unit is 3.24+: its laptimer_config.txt carries the sessionNo= counter."""
+        raw = self.read_text_file(f"{SCREEN_CONFIGS_DIR}/laptimer_config.txt") or b""
+        return bool(re.search(rb"^\s*sessionNo\s*=", raw, re.M))
+
+    def obsolete_laptimer_files(self, files: List[Tuple[str, int, float]], live=()) -> List[str]:
+        """Ids of the files the dash no longer writes or reads (LAPDATA_OBSOLETE), in the unit's laptimerdata
+        folder and on a mounted stick — [] unless the dash on the unit is 3.24+. The old Racebox MAC file is
+        only listed once GPS_MAC_Address.txt is there beside it."""
+        names = {(self.lapdata_split(i)[0], self.lapdata_split(i)[1].lower()) for i, _s, _m in files}
+        cands = [i for i, _sz, _mt in files if i not in set(live) and self.lapdata_split(i)[0] != "usbroot"
+                 and self.LAPDATA_OBSOLETE.match(self.lapdata_split(i)[1])
+                 and (not self.lapdata_split(i)[1].lower().endswith("racebox_mac_address.txt")
+                      or (self.lapdata_split(i)[0], "gps_mac_address.txt") in names)]
+        if not cands or not self.laptimer_uses_session_no():
+            return []
+        return cands
+
+    def remove_laptimer_files(self, ids: List[str]) -> List[str]:
+        """Delete these lap-data files (ids from list_laptimer_data), skipping any a process has open. Returns
+        the ids removed."""
+        _, opened, _ = self._run("for p in /proc/[0-9]*/fd/*; do readlink \"$p\"; done 2>/dev/null || true")
+        busy = {ln.strip() for ln in opened.splitlines() if ln.strip()}
+        removed = []
+        for i in ids:
+            src, rel = self.lapdata_split(i)
+            base = self.lapdata_base(src)
+            if not base or src == "usbroot" or ".." in rel.split("/"):
+                continue
+            path = f"{base}/{rel}"
+            if path in busy:
+                continue
+            rc, out, _ = self._run(f"[ -f {_sq(path)} ] && rm -f {_sq(path)} && echo gone")
+            if rc == 0 and out.strip() == "gone":
+                removed.append(i)
+        if removed:
+            self._run("sync")
+            self.log(f"Removed {len(removed)} file(s) the LapTimer no longer uses: "
+                     + ", ".join(self.lapdata_split(i)[1] for i in removed[:8]) + (" …" if len(removed) > 8 else ""))
+        return removed
 
     def remove_empty_laptimer_files(self, files: List[Tuple[str, int, float]], live=()) -> List[str]:
         """Delete the 0-byte S####_….csv, …_summary.csv, …_sbest.txt and ….bak files in the unit's own laptimerdata folder
@@ -3313,6 +3360,22 @@ class IC7Device:
             # the previous version kept as <name>.bak, and ISO-8859-1 text.
             old = self.read_text_file(remote) or b""
             had_end = any(ln.strip() == "#END" for ln in _lt.decode_dash_text(old).splitlines())
+            # sessionNo= is the dash's session counter (it numbers S0001, S0002, … from it): a session driven
+            # while this text was open has moved it on, and saving the older number would make the dash reuse
+            # session numbers. Keep the device's when it's ahead (or when the edit dropped the line).
+            pat = re.compile(r"^\s*sessionNo\s*=\s*(\d+)\s*$", re.M)
+            m_dev = pat.search(_lt.decode_dash_text(old))
+            m_new = pat.search(text)
+            if m_dev and (not m_new or int(m_new.group(1)) < int(m_dev.group(1))):
+                if m_new:
+                    text = text[:m_new.start()] + f"sessionNo={m_dev.group(1)}" + text[m_new.end():]
+                else:
+                    lines = text.rstrip("\n").split("\n")
+                    at = next((i for i in range(len(lines) - 1, -1, -1) if lines[i].strip() == "#END"), len(lines))
+                    lines.insert(at, f"sessionNo={m_dev.group(1)}")
+                    text = "\n".join(lines) + "\n"
+                self.log(f"  {name}: kept the dash's session counter sessionNo={m_dev.group(1)} "
+                         f"(the edited text had {m_new.group(1) if m_new else 'none'}).")
             if had_end and not any(ln.strip() == "#END" for ln in text.splitlines()):
                 text = text.rstrip("\n") + "\n#END\n"
                 self.log(f"  {name}: the '#END' line was missing — put back at the end.")
@@ -8880,6 +8943,11 @@ def run_gui(initial_zip: Optional[str] = None):
                     log(f"Couldn't remove the empty leftover files: {e}")
                     gone = set()
                 files = [f for f in files if not (f[0].startswith("dev:") and f[0][4:] in gone)]
+                try:
+                    info["obsolete"] = [] if temp_usb else dev.obsolete_laptimer_files(files, info.get("live") or ())
+                except Exception as e:          # noqa: BLE001  (only an offer)
+                    log(f"Couldn't check for files the LapTimer no longer uses: {e}")
+                    info["obsolete"] = []
             if info["usb"] == "unmounted":
                 log(f"Lap data: a USB stick ({info['usb_device']}) is in the GARW but not mounted — the LapTimer "
                     "dash only mounts it while its screen is showing.")
@@ -8997,6 +9065,28 @@ def run_gui(initial_zip: Optional[str] = None):
         ttk.Button(row, text="Untick all", command=lambda: set_all(False)).pack(side="left", padx=(6, 0))
         if other:
             ttk.Checkbutton(row, text=f"Show other files ({len(other)})", variable=show_other, command=fill).pack(side="left", padx=(18, 0))
+        obsolete = [i for i in (info.get("obsolete") or []) if not temp_usb]
+        if obsolete:
+            def tidy():
+                where = lambda i: "USB stick" if stick(i) else "device"   # noqa: E731
+                listing = "\n".join(f"  {split_id(i)[1]}  ({where(i)})" for i in obsolete[:14]) + \
+                    ("\n  …" if len(obsolete) > 14 else "")
+                if not messagebox.askyesno(
+                        "Remove old LapTimer files?",
+                        f"The LapTimer on this GARW (3.24 or later) no longer writes or reads these {len(obsolete)} "
+                        f"file(s) — its session counter is now sessionNo= in laptimer_config.txt, the lap results "
+                        f"are in the logs, and it keeps no .bak copies:\n\n{listing}\n\nDelete them? Session logs, "
+                        "summaries of older sessions and best laps are not touched.", icon="warning", parent=dlg):
+                    return
+                dlg.destroy()
+
+                def worker():
+                    with IC7Device(log, confirm) as dev:
+                        dev.remove_laptimer_files(obsolete)
+                    ui(do_lapdata_download)
+                start(worker)
+            ttk.Button(row, text=f"Tidy up ({len(obsolete)} old file{'s' if len(obsolete) != 1 else ''})…",
+                       command=tidy).pack(side="left", padx=(18, 0))
         delete_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(row, text="Remove from device after a verified download" + (" (not from the stick: read-only)" if temp_usb else ""),
                         variable=delete_var).pack(side="left", padx=(24, 0))
@@ -10185,10 +10275,12 @@ def run_gui(initial_zip: Optional[str] = None):
                 txt = ""
             lines = [ln for ln in txt.splitlines() if ln.strip() and "LAPANALYSIS_READY" not in ln]
             tail = "\n".join(lines[-25:])
-            # keep a copy: the next launch starts lap_analysis.log afresh
+            # keep a copy: the next launch starts lap_analysis.log afresh. It ends with how the process ended,
+            # which the window itself can't write (the exit code only exists once it's gone).
             saved = LA_LOG.with_name("lap_analysis_crash.log")
             try:
-                saved.write_text(txt, encoding="utf-8")
+                saved.write_text(txt.rstrip("\n") + f"\n{datetime.now():%Y-%m-%d %H:%M:%S}  the window ended: {why}\n",
+                                 encoding="utf-8")
             except OSError:
                 saved = LA_LOG
             log(f"Lap Analysis: the full analysis window closed unexpectedly ({why}). "
@@ -10223,6 +10315,14 @@ def run_gui(initial_zip: Optional[str] = None):
             hint = {"SIGKILL": "killed — often the system running out of memory",
                     "SIGSEGV": "crashed", "SIGABRT": "aborted", "SIGBUS": "crashed"}.get(name, "stopped")
             return f"{hint}, {name}"
+        if rc is not None and rc > 0x7FFFFFFF:          # Windows NTSTATUS crash codes
+            known = {0xC0000005: "crashed: access violation", 0xC0000409: "crashed: fast fail / stack buffer overrun "
+                     "(how Qt and some drivers stop a process)", 0xC0000374: "crashed: heap corruption",
+                     0xC00000FD: "crashed: stack overflow", 0x80000003: "crashed: breakpoint (an assertion)",
+                     0xC000001D: "crashed: illegal instruction", 0xC0000094: "crashed: integer divide by zero"}
+            return f"{known.get(rc, 'crashed')}, exit code 0x{rc:08X}"
+        if rc == 3 and platform.system() == "Windows":
+            return "aborted, exit code 3"
         return f"exit code {rc}"
 
     la_open_btn.configure(command=la_open)
@@ -12024,6 +12124,21 @@ def run_lap_analysis(path: Optional[str]) -> int:
         from PySide6 import QtCore, QtWidgets
         if os.environ.get("LAPANALYSIS_SAFE_GL"):     # must be set before the QApplication exists
             QtCore.QCoreApplication.setAttribute(QtCore.Qt.AA_UseSoftwareOpenGL)
+        # Qt's own warnings and fatal errors: on Windows a GUI program sends them to the debugger, so without
+        # this a Qt or driver failure leaves nothing in the log
+        _qt_kinds = {QtCore.QtMsgType.QtDebugMsg: "debug", QtCore.QtMsgType.QtInfoMsg: "info",
+                     QtCore.QtMsgType.QtWarningMsg: "warning", QtCore.QtMsgType.QtCriticalMsg: "critical",
+                     QtCore.QtMsgType.QtFatalMsg: "FATAL"}
+
+        def _qt_message(kind, ctx, msg):
+            if kind == QtCore.QtMsgType.QtDebugMsg:
+                return
+            try:
+                where = f" ({ctx.category})" if getattr(ctx, "category", None) not in (None, "", "default") else ""
+                print(f"[qt {_qt_kinds.get(kind, kind)}{where}] {msg}", flush=True)
+            except Exception:                        # noqa: BLE001
+                pass
+        QtCore.qInstallMessageHandler(_qt_message)
         qapp = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv)
         try:                                         # what a crash report needs to be useful
             import PySide6

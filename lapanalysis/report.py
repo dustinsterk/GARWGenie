@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import List, Optional
 
 import numpy as np
@@ -50,6 +51,12 @@ def session_summary(session: Session) -> str:
         lines.append(f"Track         : {session.vbo.track_name}")
     lines.append(f"Samples       : {session.vbo.n_samples} @ "
                  f"{session.vbo.sample_rate:.0f} Hz")
+    sf = getattr(session.vbo, "session_fields", None) or {}
+    if sf.get("session"):
+        lines.append(f"Dash session  : {sf['session']}" + (f", {sf['country']}" if sf.get("country") else "")
+                     + (f", delta vs {sf['delta']}" if sf.get("delta") else "")
+                     + (f", GPS time {sf['gps_time']}" if sf.get("gps_time") else "")
+                     + (f", LapTimer {sf['dash']}" if sf.get("dash") else ""))
     if getattr(session.vbo, "gps_type", ""):
         lines.append(f"GPS           : {session.vbo.gps_type}")
     sb = getattr(session.vbo, "dash_session_best", None) or {}
@@ -59,7 +66,8 @@ def session_summary(session: Session) -> str:
         check = ("" if mine is None else
                  "  (same as the best lap here)" if abs(mine - t) < 0.0015 else
                  f"  (best lap here: {fmt_time(mine)})")
-        lines.append(f"Dash best     : {fmt_time(t)} session best (_sbest.txt){check}")
+        src = (f"lap {sb['lap']}, marked best in the log" if sb.get("source") == "log" else "_sbest.txt")
+        lines.append(f"Dash best     : {fmt_time(t)} session best ({src}){check}")
     lines.append(f"Channels      : {', '.join(sorted(session.vbo.channels))}")
     runs = getattr(session, "mode", "laps") == "runs"
     p2p = getattr(session, "mode", "laps") == "p2p"
@@ -189,7 +197,42 @@ def accel_block(session: Session, units=None) -> str:
             else:
                 cells.append(f"{val:13.2f}s")
         lines.append(f"{n:>4}  " + "  ".join(cells) + f"  {conv(m['top']):>9.1f}  {m['peak_g']:>6.2f}")
+    dash = dash_accel_lines(session, imperial)
+    if dash:
+        lines += ["", "The dash's own timing (its '# accel run' lines; its rules for the start can differ "
+                      "from launch-to-first-movement above):"] + dash
     return "\n".join(lines)
+
+
+_DASH_ACCEL = (("0_60mph_s", "0-60 mph", None), ("0_100kmh_s", "0-100 km/h", None), ("60ft_s", "60 ft", None),
+               ("eighth_s", "1/8 mi", "eighth_trap_kmh"), ("quarter_s", "1/4 mi", "quarter_trap_kmh"))
+
+
+def dash_accel_lines(session: Session, imperial: bool) -> List[str]:
+    """One line per run with the LapTimer's own figures (LapTimer 3.24+ acceleration logs), [] without."""
+    runs = getattr(session.vbo, "dash_accel_runs", None) or {}
+    out = []
+    for n in sorted(runs):
+        f = runs[n]
+        cells = []
+        for key, label, trap in _DASH_ACCEL:
+            v = (f.get(key) or "").strip()
+            if not v:
+                continue
+            cell = f"{label} {float(v):.2f}s" if re.match(r"^-?\d+(\.\d+)?$", v) else f"{label} {v}"
+            tv = (f.get(trap) or "").strip() if trap else ""
+            if tv and re.match(r"^\d+(\.\d+)?$", tv):
+                cell += f" @{float(tv) / 1.609344:.1f} mph" if imperial else f" @{float(tv):.1f} km/h"
+            cells.append(cell)
+        vmax = (f.get("vmax_kmh") or "").strip()
+        if re.match(r"^\d+(\.\d+)?$", vmax):
+            cells.append(f"top {float(vmax) / 1.609344:.1f} mph" if imperial else f"top {float(vmax):.1f} km/h")
+        if (f.get("end") or "").strip():
+            cells.append(f"ended: {f['end'].strip()}")
+        if (f.get("gps_gap") or "").strip() in ("1", "true"):
+            cells.append("GPS gap")
+        out.append(f"  Run {n}: " + (" · ".join(cells) if cells else "no figures"))
+    return out
 
 
 def coach_block(rep, lap_number: Optional[int] = None, units=None) -> str:
@@ -213,6 +256,9 @@ def coach_block(rep, lap_number: Optional[int] = None, units=None) -> str:
         lines.append("This log has the dash's own coach notes: they're shown as the dash said them, next to "
                      "Genie's replay (the same coach run again on the logged laps — normally word for word; "
                      "where they differ, the dash's notes are the record).")
+    recap = ((getattr(rep, "logged_laps", None) or {}).get(-1) or {}).get("after") or []
+    if recap:
+        lines.append("The dash's recap at the end of the session: " + " · ".join(recap))
     if rep.summary:
         lines.append("Focus for this session (what the coach's recap says):")
         for it in rep.summary:
@@ -244,6 +290,8 @@ def coach_block(rep, lap_number: Optional[int] = None, units=None) -> str:
             if lap.next_tips:
                 lines.append(("  " if pre else "") + "Before the next lap it would say: "
                              + q(t for _n, t in sorted(lap.next_tips.items())))
+            if lap.notes:
+                lines.append("  The coach: " + "; ".join(lap.notes))
             if lap.losses:
                 lines.append(f"Lap {lap.number} against each corner's best run: "
                              + " · ".join(f"T{n} {ms / 1000:+.2f}s" for n, ms in sorted(lap.losses.items())))

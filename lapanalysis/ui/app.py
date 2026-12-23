@@ -909,6 +909,13 @@ class MainWindow(QtWidgets.QMainWindow):
                        + "".join(f"<td {td}>{c}</td>" for c in cells)
                        + f"<td {td}>{conv(m['top']):.1f}</td><td {td}>{'—' if peak != peak else f'{peak:.2f}'}</td></tr>")
         out.append("</table>")
+        from ..report import dash_accel_lines
+        dash = dash_accel_lines(self.session, imperial)
+        if dash:
+            esc = lambda t: t.replace("&", "&amp;").replace("<", "&lt;")   # noqa: E731
+            out.append("<div style='color:#7f8794;margin-top:12px'>The dash's own timing (its start rules can "
+                       "differ from first movement):</div>"
+                       + "".join(f"<div style='margin:2px 0'>{esc(d.strip())}</div>" for d in dash))
         if a is not None and a.reference is not None and a.reference is not a.lap:
             lap, ref = a.lap, a.reference
             common = min(lap.length, ref.length)
@@ -2601,4 +2608,7 @@ def launch(path: Optional[str] = None, session: Optional[Session] = None) -> int
     # macOS in particular will open a Python GUI behind whatever has focus
     win.raise_()
     win.activateWindow()
-    return app.exec()
+    rc = app.exec()
+    from .view3d import clear_marker_at_exit
+    clear_marker_at_exit()           # closed normally: a 3D start this time didn't take the window down
+    return rc

@@ -13,6 +13,7 @@ rather than breaking the window.
 
 from __future__ import annotations
 
+import os
 from typing import Optional
 
 import numpy as np
@@ -53,6 +54,47 @@ def gl_context_available() -> bool:
 
 
 OPENGL = _BINDINGS
+
+#: Left while the 3D view is starting and removed once it has drawn its first frame. Still there at the next
+#: launch means the window died while the 3D view started (a graphics-driver crash takes the whole process,
+#: with nothing Python can catch), so the 3D tab asks before trying again instead of crashing every time.
+STARTING_MARKER = os.path.join(os.path.expanduser("~/.garw_genie"), "lap_analysis", "3d_starting")
+
+
+_started_here = False
+
+
+def _mark_starting(on: bool, note: str = "") -> None:
+    global _started_here
+    if on:
+        _started_here = True
+    try:
+        if on:
+            os.makedirs(os.path.dirname(STARTING_MARKER), exist_ok=True)
+            with open(STARTING_MARKER, "w", encoding="utf-8") as fh:
+                fh.write(note)
+        elif os.path.exists(STARTING_MARKER):
+            os.remove(STARTING_MARKER)
+    except OSError:
+        pass
+
+
+def clear_marker_at_exit() -> None:
+    """The window closed normally: a 3D start this run didn't take it down. (A marker left by an earlier
+    crash stays while nobody has tried 3D again, so the tab keeps asking first.)"""
+    if _started_here:
+        _mark_starting(False)
+
+
+def _last_start_failed() -> str:
+    """What the previous launch's 3D view had got to when the window died ('' if it didn't)."""
+    if os.environ.get("LAPANALYSIS_SAFE_GL"):
+        return ""                                         # software graphics: a fresh try is the point
+    try:
+        with open(STARTING_MARKER, encoding="utf-8") as fh:
+            return fh.read().strip() or "starting"
+    except OSError:
+        return ""
 
 #: Vertical relief applied to the racing line, as a multiple of true scale.
 #:
@@ -155,6 +197,8 @@ if _BINDINGS:
         _failed = False
 
         def initializeGL(self):                          # noqa: N802
+            print("[3d] starting OpenGL …", flush=True)
+            _mark_starting(True, "creating the OpenGL view")
             super().initializeGL()
             try:
                 info = [(GL.glGetString(k) or b"?").decode("latin-1", "replace")
@@ -163,10 +207,24 @@ if _BINDINGS:
                 prof = "core" if fmt.profile() == QtGui.QSurfaceFormat.OpenGLContextProfile.CoreProfile else "compat"
                 print(f"[3d] OpenGL: {info[0]} · {info[1]} · {info[2]} "
                       f"(context {fmt.majorVersion()}.{fmt.minorVersion()} {prof})", flush=True)
+                _mark_starting(True, f"drawing the first frame on {info[1]} ({info[2]})")
             except Exception as e:                       # noqa: BLE001
                 print(f"[3d] OpenGL: couldn't read the driver info ({e!r})", flush=True)
 
         def paintGL(self, *a, **k):                      # noqa: N802
+            undo = []
+            if not self._painted:
+                # first frame: say which item is being drawn, so a crash inside the driver (which leaves no
+                # Python traceback) still shows where it happened — the last such line is the culprit
+                print(f"[3d] first frame: {len(self.items)} items", flush=True)
+                for it in list(self.items):
+                    orig = it.paint
+
+                    def traced(_orig=orig, _name=type(it).__name__):
+                        print(f"[3d]   drawing {_name}", flush=True)
+                        return _orig()
+                    it.paint = traced
+                    undo.append((it, orig))
             try:
                 super().paintGL(*a, **k)
             except Exception:                            # noqa: BLE001
@@ -175,8 +233,12 @@ if _BINDINGS:
                     import traceback
                     print("[3d] drawing failed:\n" + traceback.format_exc(), flush=True)
                 raise
+            finally:
+                for it, orig in undo:
+                    it.paint = orig
             if not self._painted:
                 self._painted = True
+                _mark_starting(False)
                 print(f"[3d] first frame drawn ({len(self.items)} items, {self.width()}x{self.height()})", flush=True)
 
 
@@ -219,6 +281,29 @@ class View3D(QtWidgets.QWidget):
         # decided per instance: the probe needs a QApplication to exist
         self._gl = gl_context_available()
 
+        self._guard = None
+        failed = _last_start_failed() if self._gl else ""
+        if failed:
+            # the window died last time while the 3D view started: don't take it down again unasked
+            self._guard = QtWidgets.QWidget()
+            gl_ = QtWidgets.QVBoxLayout(self._guard)
+            gl_.addStretch(1)
+            msg = QtWidgets.QLabel(
+                "The analysis window closed by itself the last time the 3D view started on this computer "
+                f"(it was {failed}) — usually the graphics driver.\n\n"
+                "Everything else works without it. To use 3D, update the graphics driver, or close this window "
+                "and reopen it from GARW Genie with software graphics (it offers that after a crash).")
+            msg.setWordWrap(True)
+            msg.setAlignment(QtCore.Qt.AlignCenter)
+            msg.setStyleSheet("color:#7f8794; padding:12px 24px;")
+            gl_.addWidget(msg)
+            btn = QtWidgets.QPushButton("Try the 3D view again")
+            btn.setFixedWidth(220)
+            btn.clicked.connect(self._try_again)
+            gl_.addWidget(btn, 0, QtCore.Qt.AlignCenter)
+            gl_.addStretch(2)
+            lay.addWidget(self._guard, 1)
+            print(f"[3d] not started: the window closed last time while the 3D view was {failed}", flush=True)
         if self._gl:
             self.view = _LoggingGLView()
             self.view.setMinimumHeight(80)
@@ -304,14 +389,25 @@ class View3D(QtWidgets.QWidget):
         # — dozens a second while zooming over aerial tiles — goes through the
         # GPU driver too. Some Linux drivers fall over under that (the window
         # just vanishes), and nobody who never looks at 3D should pay for it.
-        if self.view is not None and not getattr(self, "_view_attached", True):
+        if self.view is not None and not getattr(self, "_view_attached", True) and self._guard is None:
             self._view_attached = True
+            print("[3d] 3D tab opened", flush=True)
             self.layout().insertWidget(0, self.view, 1)
             # a GL widget added to a window that is already showing can stay blank until something makes it
             # repaint (seen on Windows): ask for a frame once it has its size
             QtCore.QTimer.singleShot(0, self.view.update)
             QtCore.QTimer.singleShot(300, self.view.update)
         super().showEvent(ev)
+
+    def _try_again(self) -> None:
+        if self._guard is not None:
+            self._guard.hide()
+            self.layout().removeWidget(self._guard)
+            self._guard.deleteLater()
+            self._guard = None
+        _mark_starting(False)
+        if self.isVisible():
+            self.showEvent(QtGui.QShowEvent())
 
     def eventFilter(self, obj, event):                    # noqa: N802
         if self.view is not None and obj is self.view:
