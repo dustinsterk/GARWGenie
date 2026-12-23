@@ -110,7 +110,7 @@ except Exception as _e:  # pragma: no cover — not just ImportError: a broken d
     PARAMIKO_ERROR = f"{type(_e).__name__}: {_e}"
 
 APP_NAME = "GARW Genie"
-APP_VERSION = "6.3.5"
+APP_VERSION = "6.3.6"
 
 TARGET_SSID = "GARW"
 WIFI_PASSWORD = "garwicxX"      # the unit's own hotspot; editable in the header
@@ -10319,7 +10319,8 @@ def run_gui(initial_zip: Optional[str] = None):
             known = {0xC0000005: "crashed: access violation", 0xC0000409: "crashed: fast fail / stack buffer overrun "
                      "(how Qt and some drivers stop a process)", 0xC0000374: "crashed: heap corruption",
                      0xC00000FD: "crashed: stack overflow", 0x80000003: "crashed: breakpoint (an assertion)",
-                     0xC000001D: "crashed: illegal instruction", 0xC0000094: "crashed: integer divide by zero"}
+                     0xC000001D: "crashed: illegal instruction",
+                     0xCFFFFFFF: "stopped responding and was ended (Windows' 'not responding' close)", 0xC0000094: "crashed: integer divide by zero"}
             return f"{known.get(rc, 'crashed')}, exit code 0x{rc:08X}"
         if rc == 3 and platform.system() == "Windows":
             return "aborted, exit code 3"

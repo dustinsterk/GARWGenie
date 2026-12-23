@@ -112,6 +112,7 @@ DEFAULT_Z_SCALE = 0.0
 #: for — the kerbs and track edges you are judging your line against. Slightly
 #: see-through by default so the surface reads through it.
 DEFAULT_RIBBON_ALPHA = 0.55
+CAR_RADIUS_M = 2.2              # the car marker: a ball this big (m), sitting on the line
 TRACK_HALF_WIDTH = 4.0          # meters either side of the logged line
 
 # Draw order. pyqtgraph sorts scene items by depthValue() and draws ascending,
@@ -709,9 +710,12 @@ class View3D(QtWidgets.QWidget):
             self.view.addItem(self._ref_line)
             self._items.append(self._ref_line)
 
-        self._car = gl.GLScatterPlotItem(pos=np.zeros((1, 3)), size=14,
-                                         color=(1, 1, 1, 1), pxMode=True)
-        self._car.setGLOptions(_gl_opts("translucent", True))
+        # The car: a small ball (a mesh), not a GLScatterPlotItem. A scatter point is drawn as a GL point
+        # sprite, and on Intel UHD drivers (Windows, GL 4.6 compat) that froze the window on its first frame
+        # until Windows ended it ("not responding", exit 0xCFFFFFFF). Meshes draw fine everywhere.
+        self._car = gl.GLMeshItem(meshdata=gl.MeshData.sphere(rows=8, cols=14, radius=CAR_RADIUS_M),
+                                  color=(1, 1, 1, 1), smooth=True, drawEdges=False)
+        self._car.setGLOptions(_gl_opts("opaque", True))
         self._car.setDepthValue(DEPTH_CAR)
         self.view.addItem(self._car)
         self._items.append(self._car)
@@ -803,8 +807,8 @@ class View3D(QtWidgets.QWidget):
             return
         lap = self.lap
         z = float(np.interp(s, lap.s, self._elevation(lap))) * self._z_scale
-        pos = np.array([[lap.at(s, lap.x), lap.at(s, lap.y), z + 1.0]])
-        self._car.setData(pos=pos)
+        self._car.resetTransform()
+        self._car.translate(float(lap.at(s, lap.x)), float(lap.at(s, lap.y)), z + CAR_RADIUS_M)
         if self._follow:
             self._update_camera(s)
 
