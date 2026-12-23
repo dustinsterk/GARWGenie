@@ -315,7 +315,8 @@ if _BINDINGS:
                 fmt = self.format()
                 prof = "core" if fmt.profile() == QtGui.QSurfaceFormat.OpenGLContextProfile.CoreProfile else "compat"
                 print(f"[3d] OpenGL: {info[0]} · {info[1]} · {info[2]} "
-                      f"(context {fmt.majorVersion()}.{fmt.minorVersion()} {prof})", flush=True)
+                      f"(context {fmt.majorVersion()}.{fmt.minorVersion()} {prof}, {fmt.samples()}x samples"
+                      f"{', software graphics' if os.environ.get('LAPANALYSIS_SAFE_GL') else ''})", flush=True)
                 _mark_starting(True, f"drawing the first frame on {info[1]} ({info[2]})")
             except Exception as e:                       # noqa: BLE001
                 print(f"[3d] OpenGL: couldn't read the driver info ({e!r})", flush=True)
@@ -446,12 +447,15 @@ class View3D(QtWidgets.QWidget):
             # Lines are drawn plain and smoothed by 4x multisampling instead of GL_LINE_SMOOTH: smoothed wide lines
             # fall onto a very slow path in Intel's OpenGL driver — on a UHD (i3-1115G4) the first frame with the
             # racing line stalled the GPU until Windows closed the window as not responding.
-            try:
-                fmt = self.view.format()
-                fmt.setSamples(4)
-                self.view.setFormat(fmt)
-            except Exception:                            # noqa: BLE001
-                pass
+            # Not with software graphics: Qt's bundled software OpenGL (opengl32sw, an older Mesa) can't make the
+            # multisampled buffer, and the 3D view then stays an empty box.
+            if not os.environ.get("LAPANALYSIS_SAFE_GL"):
+                try:
+                    fmt = self.view.format()
+                    fmt.setSamples(4)
+                    self.view.setFormat(fmt)
+                except Exception:                        # noqa: BLE001
+                    pass
             self.view.setMinimumHeight(80)
             self.view.setBackgroundColor(QtGui.QColor("#0e1013"))
             self.view.installEventFilter(self)
