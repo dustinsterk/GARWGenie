@@ -110,7 +110,7 @@ except Exception as _e:  # pragma: no cover — not just ImportError: a broken d
     PARAMIKO_ERROR = f"{type(_e).__name__}: {_e}"
 
 APP_NAME = "GARW Genie"
-APP_VERSION = "6.3.6"
+APP_VERSION = "6.3.7"
 
 TARGET_SSID = "GARW"
 WIFI_PASSWORD = "garwicxX"      # the unit's own hotspot; editable in the header
@@ -12179,7 +12179,27 @@ def run_lap_analysis(path: Optional[str]) -> int:
                 print("no visible window yet — retrying", flush=True)
                 QtCore.QTimer.singleShot(500, report)
         QtCore.QTimer.singleShot(0, report)
-        return la_app.launch(path)
+        # Hang watchdog: if the window stops responding for 20 s (a graphics driver stuck inside a draw call
+        # looks like that — Windows then offers to close it), every thread's Python stack goes to the log,
+        # showing exactly where it got stuck. Re-armed every 2 s while the window is responsive.
+        if fh is not None:
+            def _rearm():
+                try:
+                    faulthandler.dump_traceback_later(20, repeat=False, file=fh)
+                except Exception:                    # noqa: BLE001
+                    pass
+            _rearm()
+            _wd = QtCore.QTimer()
+            _wd.timeout.connect(_rearm)
+            _wd.start(2000)
+            qapp._garw_watchdog = _wd                # keep it alive
+        try:
+            return la_app.launch(path)
+        finally:
+            try:
+                faulthandler.cancel_dump_traceback_later()
+            except Exception:                        # noqa: BLE001
+                pass
     except BaseException as e:
         if isinstance(e, SystemExit):
             raise

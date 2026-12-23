@@ -14,6 +14,7 @@ rather than breaking the window.
 from __future__ import annotations
 
 import os
+import re
 from typing import Optional
 
 import numpy as np
@@ -84,6 +85,31 @@ def clear_marker_at_exit() -> None:
     crash stays while nobody has tried 3D again, so the tab keeps asking first.)"""
     if _started_here:
         _mark_starting(False)
+
+
+SKIP_FILE = os.path.join(os.path.dirname(STARTING_MARKER), "3d_leave_out.txt")
+#: item types the 3D view can do without, and what they are to a reader
+OPTIONAL_TYPES = {"GLTextItem": "the turn and start/finish labels"}
+
+
+def left_out() -> set:
+    """Item types that froze or crashed this computer's graphics driver before: left out of the scene."""
+    try:
+        with open(SKIP_FILE, encoding="utf-8") as fh:
+            return {ln.strip() for ln in fh if ln.strip() in OPTIONAL_TYPES}
+    except OSError:
+        return set()
+
+
+def _leave_out(kind: str) -> None:
+    try:
+        have = left_out()
+        if kind in OPTIONAL_TYPES and kind not in have:
+            os.makedirs(os.path.dirname(SKIP_FILE), exist_ok=True)
+            with open(SKIP_FILE, "a", encoding="utf-8") as fh:
+                fh.write(kind + "\n")
+    except OSError:
+        pass
 
 
 def _last_start_failed() -> str:
@@ -213,19 +239,28 @@ if _BINDINGS:
                 print(f"[3d] OpenGL: couldn't read the driver info ({e!r})", flush=True)
 
         def paintGL(self, *a, **k):                      # noqa: N802
-            undo = []
-            if not self._painted:
-                # first frame: say which item is being drawn, so a crash inside the driver (which leaves no
-                # Python traceback) still shows where it happened — the last such line is the culprit
-                print(f"[3d] first frame: {len(self.items)} items", flush=True)
-                for it in list(self.items):
-                    orig = it.paint
+            # Every item's first draw is logged (and noted in STARTING_MARKER) just before it happens: a driver
+            # that freezes or crashes inside GL leaves no Python traceback, so the last such line — and the
+            # marker the next launch finds — name the item type it happened in.
+            if not hasattr(self, "_seen"):
+                self._seen = set()
+            undo, fresh = [], 0
+            for it in list(self.items):
+                if id(it) in self._seen:
+                    continue
+                self._seen.add(id(it))
+                fresh += 1
+                orig = it.paint
 
-                    def traced(_orig=orig, _name=type(it).__name__):
-                        print(f"[3d]   drawing {_name}", flush=True)
-                        return _orig()
-                    it.paint = traced
-                    undo.append((it, orig))
+                def traced(_orig=orig, _name=type(it).__name__):
+                    print(f"[3d]   drawing {_name}", flush=True)
+                    _mark_starting(True, f"drawing {_name}")
+                    return _orig()
+                it.paint = traced
+                undo.append((it, orig))
+            if fresh:
+                print(f"[3d] {'first frame' if not self._painted else 'new items'}: {fresh} to draw "
+                      f"({len(self.items)} in the scene)", flush=True)
             try:
                 super().paintGL(*a, **k)
             except Exception:                            # noqa: BLE001
@@ -237,10 +272,11 @@ if _BINDINGS:
             finally:
                 for it, orig in undo:
                     it.paint = orig
-            if not self._painted:
-                self._painted = True
+            if fresh or not self._painted:
                 _mark_starting(False)
-                print(f"[3d] first frame drawn ({len(self.items)} items, {self.width()}x{self.height()})", flush=True)
+                print(f"[3d] {'first frame' if not self._painted else 'frame'} drawn "
+                      f"({len(self.items)} items, {self.width()}x{self.height()})", flush=True)
+                self._painted = True
 
 
 class View3D(QtWidgets.QWidget):
@@ -284,6 +320,13 @@ class View3D(QtWidgets.QWidget):
 
         self._guard = None
         failed = _last_start_failed() if self._gl else ""
+        m = re.search(r"drawing (\w+)", failed or "")
+        if m and m.group(1) in OPTIONAL_TYPES:
+            _leave_out(m.group(1))            # froze in something the view can do without: leave it out from now on
+        self._skip = left_out()
+        if self._skip:
+            print("[3d] leaving out " + ", ".join(OPTIONAL_TYPES[k] for k in sorted(self._skip))
+                  + f" (it froze this computer's graphics driver before; delete {SKIP_FILE} to try again)", flush=True)
         if failed:
             # the window died last time while the 3D view started: don't take it down again unasked
             self._guard = QtWidgets.QWidget()
@@ -293,7 +336,9 @@ class View3D(QtWidgets.QWidget):
                 "The analysis window closed by itself the last time the 3D view started on this computer "
                 f"(it was {failed}) — usually the graphics driver.\n\n"
                 "Everything else works without it. To use 3D, update the graphics driver, or close this window "
-                "and reopen it from GARW Genie with software graphics (it offers that after a crash).")
+                "and reopen it from GARW Genie with software graphics (it offers that after a crash)."
+                + (f"\n\nTrying again leaves out {', '.join(OPTIONAL_TYPES[k] for k in sorted(self._skip))}, "
+                   "which it was drawing when it stopped." if m and m.group(1) in self._skip else ""))
             msg.setWordWrap(True)
             msg.setAlignment(QtCore.Qt.AlignCenter)
             msg.setStyleSheet("color:#7f8794; padding:12px 24px;")
@@ -547,7 +592,7 @@ class View3D(QtWidgets.QWidget):
         item.setDepthValue(DEPTH_CAR)
         self.view.addItem(item)
         self._corner_items.append(item)
-        if label and hasattr(gl, "GLTextItem"):
+        if label and hasattr(gl, "GLTextItem") and "GLTextItem" not in self._skip:
             try:
                 txt = gl.GLTextItem(pos=np.array([px, py, z + post + 2.0]),
                                     text=str(label), color=(90, 209, 230))
@@ -638,7 +683,7 @@ class View3D(QtWidgets.QWidget):
 
         # a text label centred over the crossbar, lifted a little higher so it
         # sits above the gate rather than on it
-        if label and hasattr(gl, "GLTextItem"):
+        if label and hasattr(gl, "GLTextItem") and "GLTextItem" not in self._skip:
             mx, my = (ax + bx) / 2.0, (ay + by) / 2.0
             mz = max(za, zb) + post + 3.0
             try:
