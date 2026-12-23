@@ -9961,6 +9961,15 @@ def run_gui(initial_zip: Optional[str] = None):
     la_file_lbl.pack(side="left", padx=(12, 0))
     la_full_btn = ttk.Button(la_top, text="▶  Open full analysis window", style="Big.Accent.TButton")
     la_full_btn.pack(side="right")
+    # Software graphics for the full analysis window: kept on once chosen after a graphics-driver freeze, so a
+    # laptop whose driver can't cope doesn't freeze again every time (turn it off here after a driver update).
+    la_soft_gl = tk.BooleanVar(value=bool(cfg.get("la_software_gl", False)))
+
+    def la_soft_changed():
+        cfg["la_software_gl"] = bool(la_soft_gl.get())
+        save_config(cfg)
+    ttk.Checkbutton(la_top, text="Software graphics", variable=la_soft_gl,
+                    command=la_soft_changed).pack(side="right", padx=(0, 12))
     la_units = tk.StringVar(value=cfg.get("la_units", "Imperial (mph, ft)"))
     la_units_cb = ttk.Combobox(la_top, textvariable=la_units, state="readonly", width=16,
                                values=("Imperial (mph, ft)", "Metric (km/h, m)"))
@@ -10293,13 +10302,16 @@ def run_gui(initial_zip: Optional[str] = None):
                 extra = ""
                 if not safe_gl:
                     extra = ("\n\nReopen it with software graphics? That avoids the graphics driver, which is the "
-                             "usual cause of this, at some cost in smoothness.")
+                             "usual cause of this, at some cost in smoothness. It stays on for this computer "
+                             "(the Software graphics box beside the Open button turns it off again).")
                 msg = (f"The full analysis window closed unexpectedly ({why}).\n\n"
                        f"Details were saved to {saved} (Logs… button) — please include that file "
                        f"when reporting this.{extra}")
                 if safe_gl:
                     messagebox.showerror(APP_NAME, msg, parent=root)
                 elif messagebox.askyesno(APP_NAME, msg, parent=root):
+                    la_soft_gl.set(True)
+                    la_soft_changed()
                     la_open_full(True)
             ui(ask)
 
@@ -10327,7 +10339,7 @@ def run_gui(initial_zip: Optional[str] = None):
         return f"exit code {rc}"
 
     la_open_btn.configure(command=la_open)
-    la_full_btn.configure(command=lambda: la_open_full(False))
+    la_full_btn.configure(command=lambda: la_open_full(bool(la_soft_gl.get())))
     la_html_btn.configure(command=la_export_html)
     la_csv_btn.configure(command=la_export_csv)
     la_tree.bind("<<TreeviewSelect>>", la_analyse)

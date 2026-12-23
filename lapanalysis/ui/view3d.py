@@ -67,7 +67,7 @@ _started_here = False
 
 #: Raised whenever a release changes how the 3D view draws to get round a driver problem. A marker left by a
 #: build with an older value is ignored: the new build may well have fixed it, so 3D just starts.
-DRAW_REVISION = 3
+DRAW_REVISION = 4
 
 #: what a reader calls the scene's item types
 FRIENDLY = {"GLImageItem": "the satellite imagery", "GLMeshItem": "the racing line or the car",
@@ -337,7 +337,15 @@ if _BINDINGS:
                 def traced(_orig=orig, _name=type(it).__name__):
                     print(f"[3d]   drawing {_name}", flush=True)
                     _mark_starting(True, f"drawing {_name}")
-                    return _orig()
+                    r = _orig()
+                    # GL work is queued and runs later, so a driver that chokes on one item often only stalls
+                    # at a later call: wait for this item's work here (first draw only), so the freeze — and
+                    # the log — lands on the item that caused it
+                    try:
+                        GL.glFinish()
+                    except Exception:                    # noqa: BLE001
+                        pass
+                    return r
                 it.paint = traced
                 undo.append((it, orig))
             if fresh:
