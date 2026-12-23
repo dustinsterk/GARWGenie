@@ -352,6 +352,15 @@ class View3D(QtWidgets.QWidget):
             print(f"[3d] not started: the window closed last time while the 3D view was {failed}", flush=True)
         if self._gl:
             self.view = _LoggingGLView()
+            # Lines are drawn plain and smoothed by 4x multisampling instead of GL_LINE_SMOOTH: smoothed wide lines
+            # fall onto a very slow path in Intel's OpenGL driver — on a UHD (i3-1115G4) the first frame with the
+            # racing line stalled the GPU until Windows closed the window as not responding.
+            try:
+                fmt = self.view.format()
+                fmt.setSamples(4)
+                self.view.setFormat(fmt)
+            except Exception:                            # noqa: BLE001
+                pass
             self.view.setMinimumHeight(80)
             self.view.setBackgroundColor(QtGui.QColor("#0e1013"))
             self.view.installEventFilter(self)
@@ -587,7 +596,7 @@ class View3D(QtWidgets.QWidget):
         post = 6.0
         stem = np.array([[px, py, z], [px, py, z + post]])
         item = gl.GLLinePlotItem(pos=stem, color=(0.35, 0.82, 0.90, 0.9),
-                                 width=2, antialias=True, mode="line_strip")
+                                 width=2, antialias=False, mode="line_strip")
         item.setGLOptions(_gl_opts("translucent", True))
         item.setDepthValue(DEPTH_CAR)
         self.view.addItem(item)
@@ -675,7 +684,7 @@ class View3D(QtWidgets.QWidget):
             [bx, by, zb],
         ])
         item = gl.GLLinePlotItem(pos=strip, color=colour, width=3,
-                                 antialias=True, mode="line_strip")
+                                 antialias=False, mode="line_strip")
         item.setGLOptions(_gl_opts("translucent", True))
         item.setDepthValue(DEPTH_CAR)
         self.view.addItem(item)
@@ -736,7 +745,7 @@ class View3D(QtWidgets.QWidget):
         self._mesh = mesh
 
         edge = gl.GLLinePlotItem(pos=pts, color=(1, 1, 1, 0.25), width=1,
-                                 antialias=True, mode="line_strip")
+                                 antialias=False, mode="line_strip")
         edge.setGLOptions(_gl_opts("translucent", True))
         edge.setDepthValue(DEPTH_LINES)
         self.view.addItem(edge)
@@ -748,7 +757,7 @@ class View3D(QtWidgets.QWidget):
             zr = self._elevation(ref) * self._z_scale
             rp = np.column_stack([ref.x, ref.y, zr + 0.4])
             self._ref_line = gl.GLLinePlotItem(pos=rp, color=(0.35, 0.82, 0.90, 0.8),
-                                               width=2, antialias=True,
+                                               width=2, antialias=False,
                                                mode="line_strip")
             self._ref_line.setGLOptions(_gl_opts("translucent", True))
             self._ref_line.setDepthValue(DEPTH_LINES)
