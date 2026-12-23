@@ -509,6 +509,13 @@ class View3D(QtWidgets.QWidget):
             "the flat imagery by its height divided by tan(camera pitch).")
         self.z_slider.setMinimumWidth(40)
         self.z_slider.setMaximumWidth(90)
+        # the scene is rebuilt for a new relief: once the slider is let go (or after a pause on the keys),
+        # not on every step of a drag
+        self._z_timer = QtCore.QTimer(self)
+        self._z_timer.setSingleShot(True)
+        self._z_timer.setInterval(250)
+        self._z_timer.timeout.connect(self._apply_z)
+        self.z_slider.setTracking(False)
         self.z_slider.valueChanged.connect(self._z_changed)
         bar.addWidget(self.z_slider)
 
@@ -593,14 +600,53 @@ class View3D(QtWidgets.QWidget):
         self._tile_specs.clear()
         self._drop_tile_items()
 
-    def _drop_tile_items(self) -> None:
-        if not self._gl:
+    _GL_BUFFERS = ("m_vbo_position", "m_vbo_normal", "m_vbo_color", "m_ibo_faces", "m_vbo_edgeVerts", "m_ibo_edges")
+
+    def _discard(self, items) -> None:
+        """Take items out of the scene and free their GPU buffers and textures. pyqtgraph's removeItem leaves
+        those allocated, so every rebuild (a lap change, the relief slider) piled up more — on an Intel UHD,
+        which shares system memory, a few rebuilds of the 40 imagery tiles locked the window."""
+        if not items or self.view is None:
             return
-        for it in self._tile_items:
+        current = False
+        try:
+            ctx = self.view.context()
+            if ctx is not None and ctx.isValid():
+                self.view.makeCurrent()
+                current = True
+        except Exception:                                # noqa: BLE001
+            current = False
+        for it in items:
             try:
                 self.view.removeItem(it)
             except Exception:                            # noqa: BLE001
                 pass
+            if not current:
+                continue
+            for name in self._GL_BUFFERS:
+                buf = getattr(it, name, None)
+                try:
+                    if buf is not None and buf.isCreated():
+                        buf.destroy()
+                except Exception:                        # noqa: BLE001
+                    pass
+            tex = getattr(it, "texture", None)
+            if tex is not None:
+                try:
+                    GL.glDeleteTextures([tex])
+                except Exception:                        # noqa: BLE001
+                    pass
+                it.texture = None
+        if current:
+            try:
+                self.view.doneCurrent()
+            except Exception:                            # noqa: BLE001
+                pass
+
+    def _drop_tile_items(self) -> None:
+        if not self._gl:
+            return
+        self._discard(list(self._tile_items))
         self._tile_items.clear()
 
     def add_tile(self, arr, left: float, bottom: float,
@@ -626,11 +672,22 @@ class View3D(QtWidgets.QWidget):
         # depth writing after a translucent ribbon switched it off
         item.setGLOptions(_gl_opts("opaque", True))
         item.setDepthValue(DEPTH_GROUND)
+        item._place = (width / w_px, height / h_px, left, bottom)
         self.view.addItem(item)
         self._tile_items.append(item)
 
     def _relay_tiles(self) -> None:
-        """Re-place tiles after the ground height changes."""
+        """Re-place tiles after the ground height changes: the same items moved, not new ones. (Making 40 new
+        textures every step of the relief slider ran a shared-memory Intel GPU out of breath — pyqtgraph never
+        frees a removed item's texture — and locked the window.)"""
+        if self._tile_items and all(hasattr(it, "_place") for it in self._tile_items):
+            gz = self._ground_z()
+            for it in self._tile_items:
+                sx, sy, left, bottom = it._place
+                it.resetTransform()
+                it.scale(sx, sy, 1.0)
+                it.translate(left, bottom, gz)
+            return
         specs = list(self._tile_specs)
         self._drop_tile_items()
         for spec in specs:
@@ -670,11 +727,7 @@ class View3D(QtWidgets.QWidget):
     def _redraw_corners(self) -> None:
         if not self._gl or self.lap is None:
             return
-        for it in getattr(self, "_corner_items", []):
-            try:
-                self.view.removeItem(it)
-            except Exception:                            # noqa: BLE001
-                pass
+        self._discard(list(getattr(self, "_corner_items", [])))
         self._corner_items = []
         lap = self.lap
         for c in self._corners:
@@ -723,11 +776,7 @@ class View3D(QtWidgets.QWidget):
     def _redraw_gates(self) -> None:
         if not self._gl or self.lap is None:
             return
-        for it in getattr(self, "_gate_items", []):
-            try:
-                self.view.removeItem(it)
-            except Exception:                            # noqa: BLE001
-                pass
+        self._discard(list(getattr(self, "_gate_items", [])))
         self._gate_items = []
         gates = []
         sf = getattr(self, "_start_finish", None)
@@ -799,24 +848,12 @@ class View3D(QtWidgets.QWidget):
         self.lap, self.ref = lap, ref
         if not self._gl or lap is None:
             return
-        for it in self._items:
-            try:
-                self.view.removeItem(it)
-            except Exception:                            # noqa: BLE001
-                pass
+        self._discard(list(self._items))
         self._items.clear()
         self._car = self._ref_line = None
-        for it in getattr(self, "_gate_items", []):
-            try:
-                self.view.removeItem(it)
-            except Exception:                            # noqa: BLE001
-                pass
+        self._discard(list(getattr(self, "_gate_items", [])))
         self._gate_items = []
-        for it in getattr(self, "_corner_items", []):
-            try:
-                self.view.removeItem(it)
-            except Exception:                            # noqa: BLE001
-                pass
+        self._discard(list(getattr(self, "_corner_items", [])))
         self._corner_items = []
 
         z = self._elevation(lap) * self._z_scale
@@ -932,9 +969,33 @@ class View3D(QtWidgets.QWidget):
         self._update_camera()
 
     def _z_changed(self, value: int) -> None:
-        self._z_scale = float(value)
-        self.set_laps(self.lap, self.ref)
+        self._z_pending = float(value)
+        self._z_timer.start()
+
+    def _apply_z(self) -> None:
+        if getattr(self, "_z_pending", None) is None or self._z_pending == self._z_scale:
+            return
+        self._z_scale = self._z_pending
+        lap, ref = self.lap, self.ref
+        if not self._gl or lap is None:
+            return
+        if self._mesh is None or self._edge is None:
+            self.set_laps(lap, ref)
+            return
+        # the same items reshaped in place (new GL items each time would pile up buffers and textures)
+        z = self._elevation(lap) * self._z_scale
+        pts = np.column_stack([lap.x, lap.y, z])
+        ribbon, rib_cols = self._ribbon(pts, speed_colours(lap.speed_kmh))
+        self._ribbon_data = (ribbon["verts"], ribbon["faces"], rib_cols)
+        self._apply_alpha()                           # (sets the ribbon's mesh data)
+        self._edge.setData(pos=pts)
+        if self._ref_line is not None and ref is not None:
+            zr = self._elevation(ref) * self._z_scale
+            self._ref_line.setData(pos=np.column_stack([ref.x, ref.y, zr + 0.4]))
+        self._redraw_gates()
+        self._redraw_corners()
         self._relay_tiles()
+        self.update_cursor(getattr(self, "_cursor_s", 0.0))
 
     def heading_at(self, s: float) -> float:
         """Direction of travel in degrees, from the path itself."""
@@ -948,6 +1009,7 @@ class View3D(QtWidgets.QWidget):
                                            lap.x[j] - lap.x[k])))
 
     def update_cursor(self, s: float) -> None:
+        self._cursor_s = s
         if not self._gl or self.lap is None or self._car is None:
             return
         lap = self.lap
