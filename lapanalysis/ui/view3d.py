@@ -65,6 +65,15 @@ STARTING_MARKER = os.path.join(os.path.expanduser("~/.garw_genie"), "lap_analysi
 _started_here = False
 
 
+#: Raised whenever a release changes how the 3D view draws to get round a driver problem. A marker left by a
+#: build with an older value is ignored: the new build may well have fixed it, so 3D just starts.
+DRAW_REVISION = 3
+
+#: what a reader calls the scene's item types
+FRIENDLY = {"GLImageItem": "the satellite imagery", "GLMeshItem": "the racing line or the car",
+            "GLLinePlotItem": "the lines", "GLScatterPlotItem": "the car marker", "GLTextItem": "the labels", "Billboard3D": "the labels"}
+
+
 def _mark_starting(on: bool, note: str = "") -> None:
     global _started_here
     if on:
@@ -73,7 +82,7 @@ def _mark_starting(on: bool, note: str = "") -> None:
         if on:
             os.makedirs(os.path.dirname(STARTING_MARKER), exist_ok=True)
             with open(STARTING_MARKER, "w", encoding="utf-8") as fh:
-                fh.write(note)
+                fh.write(f"{DRAW_REVISION}|{note}")
         elif os.path.exists(STARTING_MARKER):
             os.remove(STARTING_MARKER)
     except OSError:
@@ -89,7 +98,7 @@ def clear_marker_at_exit() -> None:
 
 SKIP_FILE = os.path.join(os.path.dirname(STARTING_MARKER), "3d_leave_out.txt")
 #: item types the 3D view can do without, and what they are to a reader
-OPTIONAL_TYPES = {"GLTextItem": "the turn and start/finish labels"}
+OPTIONAL_TYPES = {"Billboard3D": "the turn and start/finish labels"}
 
 
 def left_out() -> set:
@@ -118,9 +127,14 @@ def _last_start_failed() -> str:
         return ""                                         # software graphics: a fresh try is the point
     try:
         with open(STARTING_MARKER, encoding="utf-8") as fh:
-            return fh.read().strip() or "starting"
+            text = fh.read().strip()
     except OSError:
         return ""
+    rev, sep, note = text.partition("|")
+    if not sep or not rev.isdigit() or int(rev) != DRAW_REVISION:
+        _mark_starting(False)                             # left by an older build: this one draws differently
+        return ""
+    return note or "starting"
 
 #: Vertical relief applied to the racing line, as a multiple of true scale.
 #:
@@ -152,6 +166,7 @@ DEPTH_GROUND = -100
 DEPTH_RIBBON = 0
 DEPTH_LINES = 5
 DEPTH_CAR = 10
+DEPTH_LABELS = 50
 
 
 def _gl_opts(base: str, depth_write: bool) -> dict:
@@ -196,6 +211,73 @@ def tile_texture(arr) -> Optional[np.ndarray]:
         a = rgba
     # rows run north->south and columns west->east; we need x=east, y=north
     return np.ascontiguousarray(a[::-1].transpose(1, 0, 2))
+
+
+def label_texture(text: str, rgb) -> Optional[np.ndarray]:
+    """A text label rendered off-screen to an RGBA texture (x-major, as GLImageItem wants)."""
+    font = QtGui.QFont()
+    font.setPixelSize(LABEL_PX)
+    font.setBold(True)
+    fm = QtGui.QFontMetrics(font)
+    w = max(8, fm.horizontalAdvance(text) + 2 * LABEL_PAD)
+    h = fm.height() + 2 * LABEL_PAD
+    img = QtGui.QImage(w, h, QtGui.QImage.Format_RGBA8888)
+    img.fill(QtGui.QColor(0, 0, 0, 0))
+    p = QtGui.QPainter(img)
+    try:
+        p.setRenderHints(QtGui.QPainter.RenderHint.Antialiasing | QtGui.QPainter.RenderHint.TextAntialiasing)
+        p.setFont(font)
+        path = QtGui.QPainterPath()
+        path.addText(LABEL_PAD, LABEL_PAD + fm.ascent(), font, text)
+        p.strokePath(path, QtGui.QPen(QtGui.QColor(14, 16, 19, 220), 4))      # dark rim: readable on imagery
+        p.fillPath(path, QtGui.QColor(*[int(c) for c in rgb[:3]]))
+    finally:
+        p.end()
+    ptr = img.constBits()
+    a = np.frombuffer(ptr, np.uint8, count=img.bytesPerLine() * h).reshape(h, img.bytesPerLine())[:, :w * 4]
+    return tile_texture(a.reshape(h, w, 4).copy())
+
+
+LABEL_PX = 26                   # texture font size (px); drawn at about half that on screen
+LABEL_PAD = 4
+LABEL_SCREEN_SCALE = 0.55       # screen pixels per texture pixel
+
+
+if _BINDINGS:
+    class Billboard3D(gl.GLImageItem):
+        """A text label in the 3D scene: a texture that always faces the camera and keeps about the same size
+        on screen. It replaces pyqtgraph's GLTextItem, which paints text onto the OpenGL widget with a QPainter
+        in the middle of the GL frame — Intel's UHD driver (Windows, GL 4.6) froze there until Windows closed
+        the window as not responding. Textures are what the imagery tiles use, and those draw everywhere."""
+
+        def __init__(self, pos, text: str, rgb):
+            tex = label_texture(text, rgb)
+            super().__init__(tex, smooth=True)
+            self._wpx, self._hpx = tex.shape[0], tex.shape[1]
+            self.translate(float(pos[0]), float(pos[1]), float(pos[2]))
+            self.setGLOptions({GL.GL_DEPTH_TEST: False, GL.GL_BLEND: True, GL.GL_CULL_FACE: False,
+                               "glBlendFunc": (GL.GL_SRC_ALPHA, GL.GL_ONE_MINUS_SRC_ALPHA),
+                               # depth mask left ON: with the depth test off nothing is written anyway, and
+                               # a mask left off by the last item drawn stops the next frame's clear from
+                               # clearing depth — everything then vanishes behind the stale buffer
+                               "glDepthMask": (GL.GL_TRUE,)})
+            self.setDepthValue(DEPTH_LABELS)             # after everything else: always on top
+
+        def mvpMatrix(self):                             # noqa: N802
+            view = self.view()
+            if view is None:
+                return QtGui.QMatrix4x4()
+            mv = view.currentModelView()
+            m = QtGui.QMatrix4x4()                       # no rotation: the quad lies in the screen's plane
+            m.setColumn(3, mv.column(3))                 # at the label's place, in eye space
+            depth = max(1.0, -mv.column(3).z())
+            fov = float(view.opts.get("fov", 60.0))
+            h_px = max(1.0, float(view.height()))
+            world_per_px = 2.0 * depth * np.tan(np.radians(fov) / 2.0) / h_px
+            k = world_per_px * LABEL_SCREEN_SCALE
+            m.scale(k, k, k)
+            m.translate(-self._wpx / 2.0, 0.0, 0.0)     # centred over its anchor, standing on it
+            return view.currentProjection() * m
 
 
 def speed_colours(kmh: np.ndarray) -> np.ndarray:
@@ -332,10 +414,11 @@ class View3D(QtWidgets.QWidget):
             self._guard = QtWidgets.QWidget()
             gl_ = QtWidgets.QVBoxLayout(self._guard)
             gl_.addStretch(1)
+            what = re.sub(r"drawing (\w+)", lambda mm: "drawing " + FRIENDLY.get(mm.group(1), mm.group(1)), failed)
             msg = QtWidgets.QLabel(
-                "The analysis window closed by itself the last time the 3D view started on this computer "
-                f"(it was {failed}) — usually the graphics driver.\n\n"
-                "Everything else works without it. To use 3D, update the graphics driver, or close this window "
+                "The 3D view stopped responding the last time it started on this computer "
+                f"(while {what}) — the graphics driver couldn't cope with something it draws.\n\n"
+                "Everything else works without it. To use 3D anyway, try again below, or close this window "
                 "and reopen it from GARW Genie with software graphics (it offers that after a crash)."
                 + (f"\n\nTrying again leaves out {', '.join(OPTIONAL_TYPES[k] for k in sorted(self._skip))}, "
                    "which it was drawing when it stopped." if m and m.group(1) in self._skip else ""))
@@ -601,11 +684,9 @@ class View3D(QtWidgets.QWidget):
         item.setDepthValue(DEPTH_CAR)
         self.view.addItem(item)
         self._corner_items.append(item)
-        if label and hasattr(gl, "GLTextItem") and "GLTextItem" not in self._skip:
+        if label and "Billboard3D" not in self._skip:
             try:
-                txt = gl.GLTextItem(pos=np.array([px, py, z + post + 2.0]),
-                                    text=str(label), color=(90, 209, 230))
-                txt.setDepthValue(DEPTH_CAR)
+                txt = Billboard3D((px, py, z + post + 2.0), str(label), (90, 209, 230))
                 self.view.addItem(txt)
                 self._corner_items.append(txt)
             except Exception:                            # noqa: BLE001
@@ -692,13 +773,11 @@ class View3D(QtWidgets.QWidget):
 
         # a text label centred over the crossbar, lifted a little higher so it
         # sits above the gate rather than on it
-        if label and hasattr(gl, "GLTextItem") and "GLTextItem" not in self._skip:
+        if label and "Billboard3D" not in self._skip:
             mx, my = (ax + bx) / 2.0, (ay + by) / 2.0
             mz = max(za, zb) + post + 3.0
             try:
-                txt = gl.GLTextItem(pos=np.array([mx, my, mz]), text=str(label),
-                                    color=tuple(int(c * 255) for c in colour[:3]))
-                txt.setDepthValue(DEPTH_CAR)
+                txt = Billboard3D((mx, my, mz), str(label), tuple(int(c * 255) for c in colour[:3]))
                 self.view.addItem(txt)
                 self._gate_items.append(txt)
             except Exception:                            # noqa: BLE001
