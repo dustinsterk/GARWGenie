@@ -55,6 +55,10 @@ try:
     import laptimer as _lt
 except ImportError:  # pragma: no cover
     _lt = None
+try:
+    import service as _svc
+except ImportError:  # pragma: no cover
+    _svc = None
 try:                     # Lap Analysis: the analysis core needs numpy; the full window also needs PySide6 + pyqtgraph
     import lapanalysis as _la
     _LA_ERROR = ""
@@ -110,7 +114,7 @@ except Exception as _e:  # pragma: no cover — not just ImportError: a broken d
     PARAMIKO_ERROR = f"{type(_e).__name__}: {_e}"
 
 APP_NAME = "GARW Genie"
-APP_VERSION = "6.3.8"
+APP_VERSION = "6.3.9"
 
 TARGET_SSID = "GARW"
 WIFI_PASSWORD = "garwicxX"      # the unit's own hotspot; editable in the header
@@ -5143,6 +5147,7 @@ def run_gui(initial_zip: Optional[str] = None):
     tab_set = ttk.Frame(nb, padding=14)   # IC7 Settings (the IC7's system settings over Wi-Fi)
     tab_veh = ttk.Frame(nb, padding=14)   # Vehicle Setup (IC7 vehicle.txt over Wi-Fi)
     tab_lap = ttk.Frame(nb, padding=14)
+    tab_svc = ttk.Frame(nb, padding=14)   # Service reminders (service.txt on the IC7)
     tab_la = ttk.Frame(nb, padding=14)
     nb.add(tab_repo, text="GitHub repos")
     nb.add(tab_dev, text="Device Dashes")
@@ -5154,6 +5159,8 @@ def run_gui(initial_zip: Optional[str] = None):
     nb.hide(tab_set)   # shown only when the connected IC7 has GET /settings (see settings_tab_state)
     nb.add(tab_veh, text="Vehicle Setup")
     nb.hide(tab_veh)   # shown only when the connected IC7 has the vehicle file (see vehicle_tab_state)
+    if _svc is not None:
+        nb.add(tab_svc, text="Service")
     # tab_lap (Lap Timer) is hidden until Shift + double-click on the logo (see reveal_lap_tab)
 
     def fit_tabs(_e=None):
@@ -5882,6 +5889,338 @@ def run_gui(initial_zip: Optional[str] = None):
         if not ok:
             ui(set_status, f"● GARW offline  ·  join Wi-Fi '{TARGET_SSID}'", "err")
         return ok
+
+
+    # ---------------------------------------------------------------- Service reminders tab
+    # The car's service items (oil, brake fluid, tyres…), when each was last done and how often it's due. Kept here
+    # (~/.garw_genie/service.txt) and on the IC7 as /opt/IC7/service.txt, which the firmware reads at ignition-on to
+    # warn by odometer when an item is due (see service.py). The IC7 has no clock, so the date rules (e.g. oil once a
+    # year whatever the mileage) are checked here in Genie only.
+    SVC_LOCAL = CONFIG_DIR / "service.txt"
+    svc = {"units": "mi", "items": [], "synced": cfg.get("service_synced", "")}
+
+    def svc_text() -> str:
+        return _svc.format_service(svc["units"], svc["items"])
+
+    def svc_save_local():
+        try:
+            CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+            SVC_LOCAL.write_text(svc_text(), encoding="utf-8")
+        except OSError as e:
+            log(f"WARNING: couldn't save the service list here: {e}")
+
+    def svc_load_local():
+        try:
+            svc["units"], svc["items"] = _svc.parse_service(SVC_LOCAL.read_text(encoding="utf-8"))
+        except OSError:
+            pass
+
+    def svc_text_hash(t: str) -> str:
+        import hashlib
+        return hashlib.sha1("\n".join(ln for ln in t.replace("\r", "").split("\n")
+                                      if ln.strip() and not ln.startswith("#")).encode("utf-8")).hexdigest()
+
+    if _svc is not None:
+        svc_load_local()
+        svc_top = ttk.Frame(tab_svc)
+        svc_top.pack(fill="x")
+        ttk.Label(svc_top, text="Service reminders").pack(side="left")
+        svc_btn_save = ttk.Button(svc_top, text="Save to GARW", style="Accent.TButton")
+        svc_btn_save.pack(side="right")
+        svc_btn_read = ttk.Button(svc_top, text="Read from GARW")
+        svc_btn_read.pack(side="right", padx=(0, 6))
+        ttk.Label(tab_svc, style="Muted.TLabel", wraplength=1100, justify="left",
+                  text="When each service item was last done and how often it's due. Saved to the GARW as "
+                       f"{_svc.SERVICE_FILE}, for the IC7 to warn at ignition-on when an item is due by its odometer "
+                       "(needs IC7 firmware that reads it). The IC7 has no clock, so the 'every N months' rules — oil "
+                       "once a year even under the mileage, brake fluid, tyre age — are checked here only. The "
+                       "intervals of the ready-made items are generic — use your car's own service schedule."
+                  ).pack(anchor="w", pady=(4, 8))
+        svc_row = ttk.Frame(tab_svc)
+        svc_row.pack(fill="x", pady=(0, 8))
+        ttk.Label(svc_row, text="Odometer now:").pack(side="left")
+        svc_odo = tk.StringVar(value=str(cfg.get("service_odo", "")))
+        svc_odo_entry = ttk.Entry(svc_row, textvariable=svc_odo, width=10)
+        svc_odo_entry.pack(side="left", padx=(4, 4))
+        svc_units = tk.StringVar(value=svc["units"])
+        svc_units_cb = ttk.Combobox(svc_row, textvariable=svc_units, values=("mi", "km"), state="readonly", width=4)
+        svc_units_cb.pack(side="left")
+        svc_today_lbl = ttk.Label(svc_row, style="Muted.TLabel")
+        svc_today_lbl.pack(side="left", padx=(18, 0))
+
+        svc_tv = ttk.Treeview(tab_svc, columns=("item", "last", "every", "next", "status"), show="headings",
+                              height=12, selectmode="browse")
+        for c, t, w, an in (("item", "Item", 200, "w"), ("last", "Last done", 190, "w"), ("every", "Every", 170, "w"),
+                            ("next", "Next due", 210, "w"), ("status", "Status", 230, "w")):
+            svc_tv.heading(c, text=t)
+            svc_tv.column(c, width=w, anchor=an, stretch=(c == "status"))
+        svc_tv.pack(fill="both", expand=True)
+        svc_tv.tag_configure("overdue", foreground=P["err"])
+        svc_tv.tag_configure("soon", foreground=P["warn"])
+        svc_tv.tag_configure("ok", foreground=P["ok"])
+        svc_tv.tag_configure("unknown", foreground=P["muted"])
+        svc_bar = ttk.Frame(tab_svc)
+        svc_bar.pack(fill="x", pady=(8, 0))
+        svc_btn_add = ttk.Menubutton(svc_bar, text="Add item")
+        svc_btn_add.pack(side="left")
+        svc_btn_done = ttk.Button(svc_bar, text="Done today", style="Accent.TButton")
+        svc_btn_done.pack(side="left", padx=(12, 0))
+        svc_btn_edit = ttk.Button(svc_bar, text="Edit…")
+        svc_btn_edit.pack(side="left", padx=(6, 0))
+        svc_btn_del = ttk.Button(svc_bar, text="Remove")
+        svc_btn_del.pack(side="left", padx=(6, 0))
+        svc_note = ttk.Label(svc_bar, style="Muted.TLabel")
+        svc_note.pack(side="right")
+
+        def svc_odo_value():
+            v = svc_odo.get().strip().replace(",", "")
+            try:
+                return float(v) if v else None
+            except ValueError:
+                return None
+
+        def svc_fill(select: Optional[int] = None):
+            today = datetime.now().date()
+            odo = svc_odo_value()
+            u = svc["units"]
+            svc_today_lbl.configure(text=f"Today: {today:%d %b %Y}" + ("" if odo is not None else
+                                                                        "   ·   enter the odometer to check distances"))
+            svc_tv.delete(*svc_tv.get_children())
+            rank = {"overdue": 0, "soon": 1, "ok": 2, "unknown": 3}
+            counts = {"overdue": 0, "soon": 0}
+            for i, it in enumerate(svc["items"]):
+                d = _svc.due(it, odo, today, u)
+                last = " · ".join(x for x in ((f"{it.done_odo:,} {u}" if it.done_odo is not None else ""),
+                                              (f"{it.done_date:%d %b %Y}" if it.done_date else "")) if x) or "—"
+                every = " or ".join(x for x in ((f"{it.every_odo:,} {u}" if it.every_odo else ""),
+                                                (f"{it.every_months} months" if it.every_months else "")) if x) or "—"
+                nxt = " or ".join(x for x in ((f"{d.due_odo:,} {u}" if d.due_odo is not None else ""),
+                                              (f"{d.due_date:%d %b %Y}" if d.due_date else "")) if x) or "—"
+                label = ("OK" if d.state == "ok" else d.text[:1].upper() + d.text[1:])
+                by_odo = d.left_odo is not None and d.left_odo <= (it.warn_odo or 0)
+                if d.state in ("overdue", "soon") and not by_odo:
+                    label += "  (by date: shown here, the IC7 warns by distance only)"
+                if d.state in counts:
+                    counts[d.state] += 1
+                svc_tv.insert("", "end", iid=str(i), values=(it.name, last, every, nxt, label), tags=(d.state,))
+            if select is not None and str(select) in svc_tv.get_children():
+                svc_tv.selection_set(str(select))
+                svc_tv.see(str(select))
+            bits = []
+            if counts["overdue"]:
+                bits.append(f"{counts['overdue']} overdue")
+            if counts["soon"]:
+                bits.append(f"{counts['soon']} due soon")
+            changed = svc_text_hash(svc_text()) != svc["synced"]
+            svc_note.configure(text=(", ".join(bits) + ("   ·   " if bits else "") if bits else "")
+                               + ("not saved to the GARW yet" if changed and svc["items"] else
+                                  "saved to the GARW" if svc["items"] else "add the items you look after"))
+
+        def svc_changed(select: Optional[int] = None):
+            svc_save_local()
+            svc_fill(select)
+
+        def svc_selected() -> Optional[int]:
+            sel = svc_tv.selection()
+            return int(sel[0]) if sel else None
+
+        def svc_edit_dialog(it, title: str):
+            """Edit one item; returns the edited copy, or None if cancelled."""
+            dlg = tk.Toplevel(root)
+            dlg.title(title)
+            dlg.configure(bg=P["bg"])
+            dlg.transient(root)
+            frm = ttk.Frame(dlg, padding=14)
+            frm.pack(fill="both", expand=True)
+            u = svc["units"]
+            fields = [("name", "Item", it.name),
+                      ("done_odo", f"Last done at (odometer, {u})", "" if it.done_odo is None else str(it.done_odo)),
+                      ("done_date", "Last done on (YYYY-MM-DD)", it.done_date.isoformat() if it.done_date else ""),
+                      ("every_odo", f"Every ({u})", "" if it.every_odo is None else str(it.every_odo)),
+                      ("every_months", "Every (months)", "" if it.every_months is None else str(it.every_months)),
+                      ("warn_odo", f"Warn this far ahead ({u})", "" if it.warn_odo is None else str(it.warn_odo)),
+                      ("warn_days", "Warn this many days ahead", "" if it.warn_days is None else str(it.warn_days))]
+            vars_ = {}
+            for r, (k, lab, val) in enumerate(fields):
+                ttk.Label(frm, text=lab).grid(row=r, column=0, sticky="w", pady=3)
+                v = tk.StringVar(value=val)
+                ttk.Entry(frm, textvariable=v, width=30 if k == "name" else 14).grid(row=r, column=1, sticky="w",
+                                                                                    padx=(10, 0), pady=3)
+                vars_[k] = v
+            ttk.Label(frm, style="Muted.TLabel", wraplength=380, justify="left",
+                      text="Leave a box empty when it doesn't apply — e.g. brake fluid goes by months only, tyre "
+                           "rotation by distance only.").grid(row=len(fields), column=0, columnspan=2, sticky="w",
+                                                              pady=(8, 0))
+            out = {}
+
+            def ok():
+                name = _svc.clean_name(vars_["name"].get())
+                if not name:
+                    messagebox.showerror(APP_NAME, "Give the item a name.", parent=dlg)
+                    return
+                vals = {}
+                for k in ("done_odo", "every_odo", "every_months", "warn_odo", "warn_days"):
+                    t = vars_[k].get().strip().replace(",", "")
+                    if t and not re.fullmatch(r"\d+(\.\d+)?", t):
+                        messagebox.showerror(APP_NAME, f"'{t}' isn't a number.", parent=dlg)
+                        return
+                    vals[k] = int(round(float(t))) if t else None
+                t = vars_["done_date"].get().strip()
+                try:
+                    vals["done_date"] = date_cls.fromisoformat(t) if t else None
+                except ValueError:
+                    messagebox.showerror(APP_NAME, f"'{t}' isn't a date — use YYYY-MM-DD, e.g. 2026-11-01.", parent=dlg)
+                    return
+                out["item"] = _svc.ServiceItem(name=name, **vals)
+                dlg.destroy()
+            btns = ttk.Frame(frm)
+            btns.grid(row=len(fields) + 1, column=0, columnspan=2, sticky="e", pady=(12, 0))
+            ttk.Button(btns, text="Cancel", command=dlg.destroy).pack(side="right")
+            ttk.Button(btns, text="OK", style="Accent.TButton", command=ok).pack(side="right", padx=(0, 6))
+            dlg.bind("<Return>", lambda _e: ok())
+            dlg.bind("<Escape>", lambda _e: dlg.destroy())
+            dlg.grab_set()
+            dlg.wait_window()
+            return out.get("item")
+
+        from datetime import date as date_cls
+
+        def svc_add(name: Optional[str]):
+            it = _svc.preset_item(name, svc["units"]) if name else _svc.ServiceItem(name="")
+            new = svc_edit_dialog(it, "Add service item")
+            if new:
+                svc["items"].append(new)
+                svc_changed(len(svc["items"]) - 1)
+
+        add_menu = tk.Menu(svc_btn_add, tearoff=0)
+        for n, *_rest in _svc.PRESETS:
+            add_menu.add_command(label=n, command=lambda n=n: svc_add(n))
+        add_menu.add_separator()
+        add_menu.add_command(label="Other…", command=lambda: svc_add(None))
+        svc_btn_add["menu"] = add_menu
+
+        def svc_edit():
+            i = svc_selected()
+            if i is None:
+                messagebox.showinfo(APP_NAME, "Pick an item in the list first.", parent=root)
+                return
+            new = svc_edit_dialog(svc["items"][i], "Edit service item")
+            if new:
+                svc["items"][i] = new
+                svc_changed(i)
+
+        def svc_done():
+            i = svc_selected()
+            if i is None:
+                messagebox.showinfo(APP_NAME, "Pick the item you've just done in the list first.", parent=root)
+                return
+            it = svc["items"][i]
+            odo = svc_odo_value()
+            if odo is None and it.every_odo:
+                messagebox.showinfo(APP_NAME, "Enter the odometer reading first (next to 'Odometer now'), so the next "
+                                              "service can be counted from it.", parent=root)
+                svc_odo_entry.focus_set()
+                return
+            today = datetime.now().date()
+            if not messagebox.askyesno(APP_NAME, f"Mark '{it.name}' as done today ({today:%d %b %Y})"
+                                       + (f" at {int(round(odo)):,} {svc['units']}" if odo is not None else "") + "?",
+                                       parent=root):
+                return
+            svc["items"][i] = _svc.ServiceItem(name=it.name, done_odo=int(round(odo)) if odo is not None else it.done_odo,
+                                               done_date=today, every_odo=it.every_odo, every_months=it.every_months,
+                                               warn_odo=it.warn_odo, warn_days=it.warn_days)
+            svc_changed(i)
+
+        def svc_remove():
+            i = svc_selected()
+            if i is None:
+                return
+            if messagebox.askyesno(APP_NAME, f"Remove '{svc['items'][i].name}' from the list?", parent=root):
+                del svc["items"][i]
+                svc_changed()
+
+        def svc_units_changed(_e=None):
+            new = svc_units.get()
+            old = svc["units"]
+            if new == old:
+                return
+            svc["items"] = _svc.convert_units(svc["items"], old, new)
+            svc["units"] = new
+            odo = svc_odo_value()
+            if odo is not None:
+                svc_odo.set(str(int(round(odo * (_svc.KM_PER_MI if new == "km" else 1 / _svc.KM_PER_MI)))))
+            log(f"Service: distances converted to {new} (set this to the unit your IC7 shows).")
+            svc_changed()
+
+        def svc_odo_changed(*_a):
+            cfg["service_odo"] = svc_odo.get().strip()
+            try:
+                save_config(cfg)
+            except OSError:
+                pass
+            svc_fill(svc_selected())
+
+        def svc_read():
+            def worker():
+                if not gui_preflight():
+                    raise RuntimeError(f"GARW device not reachable at {HOST}. Join Wi-Fi '{TARGET_SSID}' first.")
+                with IC7Device(log, confirm) as dev:
+                    raw = dev.read_text_file(_svc.SERVICE_FILE)
+                if raw is None:
+                    log(f"Service: the GARW has no {_svc.SERVICE_FILE} yet — add items here and Save to GARW.")
+                    return
+                text = raw.decode("utf-8", "replace")
+
+                def apply():
+                    if svc["items"] and svc_text_hash(text) != svc_text_hash(svc_text()) and not messagebox.askyesno(
+                            APP_NAME, "Replace the list here with the one on the GARW?", parent=root):
+                        return
+                    svc["units"], svc["items"] = _svc.parse_service(text)
+                    svc_units.set(svc["units"])
+                    svc["synced"] = svc_text_hash(svc_text())
+                    cfg["service_synced"] = svc["synced"]
+                    save_config(cfg)
+                    svc_changed()
+                    log(f"Service: read {len(svc['items'])} item(s) from the GARW.")
+                ui(apply)
+            start(worker)
+
+        def svc_write():
+            text = svc_text()
+
+            def worker():
+                if not gui_preflight():
+                    raise RuntimeError(f"GARW device not reachable at {HOST}. Join Wi-Fi '{TARGET_SSID}' first.")
+                with IC7Device(log, confirm) as dev:
+                    if not dev._remote_exists("/opt/IC7"):
+                        raise RuntimeError("This GARW has no /opt/IC7 folder (firmware 5 or later is needed).")
+                    raw = dev.read_text_file(_svc.SERVICE_FILE)
+                    if raw is not None:
+                        there = svc_text_hash(raw.decode("utf-8", "replace"))
+                        if there not in (svc["synced"], svc_text_hash(text)) and not confirm(
+                                APP_NAME, "The service list on the GARW has changed since it was last read or saved "
+                                          "here. Replace it with this one?"):
+                            log("Service: not saved — the GARW's list was kept.")
+                            return
+                    dev.write_text_file(_svc.SERVICE_FILE, text.encode("utf-8"), "service reminders")
+
+                def done():
+                    svc["synced"] = svc_text_hash(text)
+                    cfg["service_synced"] = svc["synced"]
+                    save_config(cfg)
+                    svc_fill(svc_selected())
+                ui(done)
+            start(worker)
+
+        svc_units_cb.bind("<<ComboboxSelected>>", svc_units_changed)
+        svc_odo.trace_add("write", svc_odo_changed)
+        svc_btn_done.configure(command=svc_done)
+        svc_btn_edit.configure(command=svc_edit)
+        svc_btn_del.configure(command=svc_remove)
+        svc_btn_read.configure(command=svc_read)
+        svc_btn_save.configure(command=svc_write)
+        svc_tv.bind("<Double-1>", lambda _e: svc_edit())
+        svc_fill()
 
     def install_packages(pkgs: List[DashPackage], origin: str):
         """Shared install path for zip and GitHub sources."""
