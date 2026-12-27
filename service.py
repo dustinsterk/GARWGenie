@@ -435,3 +435,17 @@ def checks_lines(checks: str) -> List[str]:
     for op, remark in decode_checks(checks).items():
         out.append(f"✓ {CHECK_TEXT.get(op, 'Op ' + op)}" + (f" — {remark}" if remark else ""))
     return out
+
+
+#: Lotus "special conditions" (track use, competition, hard driving): these items come round sooner —
+#: name → (every miles, every months). Track-use mode in Genie switches them, and back.
+TRACK_INTERVALS = {"Engine oil & filter": (4000, 6), "Brake pads (check)": (4000, None)}
+
+
+def track_values(name: str, units: str):
+    """(every odo, every months) for `name` with track use, in `units`, or None if it has no track interval."""
+    for n, (mi, months) in TRACK_INTERVALS.items():
+        if n.casefold() == (name or "").casefold():
+            odo = mi if units != "km" else int(round(mi * KM_PER_MI / 100.0) * 100)
+            return odo, months
+    return None

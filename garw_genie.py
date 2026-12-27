@@ -114,7 +114,7 @@ except Exception as _e:  # pragma: no cover — not just ImportError: a broken d
     PARAMIKO_ERROR = f"{type(_e).__name__}: {_e}"
 
 APP_NAME = "GARW Genie"
-APP_VERSION = "6.4.4"
+APP_VERSION = "6.4.5"
 
 TARGET_SSID = "GARW"
 WIFI_PASSWORD = "garwicxX"      # the unit's own hotspot; editable in the header
@@ -6030,6 +6030,9 @@ def run_gui(initial_zip: Optional[str] = None):
         svc_units_cb.pack(side="left")
         svc_today_lbl = ttk.Label(svc_row, style="Muted.TLabel")
         svc_today_lbl.pack(side="left", padx=(18, 0))
+        svc_track = tk.BooleanVar(value=bool(cfg.get("service_track")))
+        ttk.Checkbutton(svc_row, text="Track use (Lotus special conditions: oil and brake checks sooner)",
+                        variable=svc_track, command=lambda: svc_track_changed()).pack(side="right")
 
         svc_tv = ttk.Treeview(tab_svc, columns=("item", "details", "last", "every", "next", "status"), show="headings",
                               height=12, selectmode="browse", style="State.Treeview")
@@ -6056,6 +6059,48 @@ def run_gui(initial_zip: Optional[str] = None):
         svc_btn_hist.pack(side="left", padx=(18, 0))
         svc_note = ttk.Label(svc_bar, style="Muted.TLabel")
         svc_note.pack(side="right")
+
+        def svc_apply_track(it):
+            """A new item, with its track interval when track-use mode is on."""
+            tv_ = _svc.track_values(it.name, svc["units"]) if svc_track.get() else None
+            if tv_ is None:
+                return it
+            import dataclasses as _dc
+            return _dc.replace(it, every_odo=tv_[0], every_months=tv_[1])
+
+        def svc_track_changed():
+            """Track use on: oil and brake checks move to the Lotus special-conditions intervals (what each had is
+            kept to go back to); off: back to what they had."""
+            import dataclasses as _dc
+            on = svc_track.get()
+            u = svc["units"]
+            prev = dict(cfg.get("service_track_prev") or {})
+            changed = []
+            for k, it in enumerate(svc["items"]):
+                tv_ = _svc.track_values(it.name, u)
+                if tv_ is None:
+                    continue
+                if on:
+                    prev[it.name] = [it.every_odo, it.every_months, u]
+                    svc["items"][k] = _dc.replace(it, every_odo=tv_[0], every_months=tv_[1])
+                else:
+                    p_ = prev.pop(it.name, None)
+                    if p_:
+                        o_, m_, pu = (list(p_) + [u])[:3]
+                        if o_ is not None and pu != u:
+                            o_ = int(round(o_ * (_svc.KM_PER_MI if u == "km" else 1 / _svc.KM_PER_MI)))
+                    else:
+                        base = _svc.preset_item(it.name, u)
+                        o_, m_ = base.every_odo, base.every_months
+                    svc["items"][k] = _dc.replace(it, every_odo=o_, every_months=m_)
+                changed.append(it.name)
+            cfg["service_track"] = on
+            cfg["service_track_prev"] = prev
+            save_config(cfg)
+            log("Service: track use " + ("on" if on else "off") + (" — " + ", ".join(changed) + " now every "
+                + ("4,000 mi (Lotus special conditions)" if on else "their usual interval") if changed else
+                " (no oil or brake-check item in the list yet)") + ". Save to GARW so the IC7 warns to match.")
+            svc_changed(svc_selected())
 
         def svc_odo_value():
             v = svc_odo.get().strip().replace(",", "")
@@ -6091,6 +6136,8 @@ def run_gui(initial_zip: Optional[str] = None):
                                               (f"{it.done_date:%d %b %Y}" if it.done_date else "")) if x) or "—"
                 every = " or ".join(x for x in ((f"{it.every_odo:,} {u}" if it.every_odo else ""),
                                                 (f"{it.every_months} months" if it.every_months else "")) if x) or "—"
+                if svc_track.get() and _svc.track_values(it.name, u) is not None:
+                    every += "  (track)"
                 nxt = " or ".join(x for x in ((f"{d.due_odo:,} {u}" if d.due_odo is not None else ""),
                                               (f"{d.due_date:%d %b %Y}" if d.due_date else "")) if x) or "—"
                 label = ("OK" if d.state == "ok" else d.text[:1].upper() + d.text[1:])
@@ -6261,7 +6308,7 @@ def run_gui(initial_zip: Optional[str] = None):
                     svc_tv.see(str(have[0]))
                     svc_done()
                 return
-            it = _svc.preset_item(name, svc["units"]) if name else _svc.ServiceItem(name="")
+            it = svc_apply_track(_svc.preset_item(name, svc["units"])) if name else _svc.ServiceItem(name="")
             new = svc_edit_dialog(it, "Add service item")
             if new:
                 svc["items"].append(new)
@@ -6285,7 +6332,7 @@ def run_gui(initial_zip: Optional[str] = None):
                     parent=root):
                 return
             for n in new:
-                svc["items"].append(_svc.preset_item(n, svc["units"]))
+                svc["items"].append(svc_apply_track(_svc.preset_item(n, svc["units"])))
             svc_changed()
             log(f"Service: added the Lotus schedule — {len(new)} item(s).")
 
@@ -6429,6 +6476,73 @@ def run_gui(initial_zip: Optional[str] = None):
                         font="TkDefaultFont", padx=6, pady=4, undo=True)
             return t
 
+        def svc_last_checked(name: str, before=None):
+            """The item's latest service with a checklist (before `before`, if given), or None."""
+            got = [e for e in svc["history"] if e.item == name and e.checks and (before is None or e.when < before)]
+            return got[-1] if got else None
+
+        def checklist_panel(parent, initial: str = "", prev: Optional[dict] = None):
+            """The Lotus checklist (Service Notes section OI): a tick and a remark per operation, the last service's
+            remark beside it. (frame, get) — get() gives the encoded checks of the ticked lines."""
+            frame = ttk.Frame(parent)
+            hdr = ttk.Frame(frame)
+            hdr.pack(fill="x", pady=(0, 2))
+            ttk.Label(hdr, text="Lotus checklist — tick what was done, add a remark where useful:").pack(side="left")
+            box = ttk.Frame(frame)
+            box.pack(fill="both", expand=True)
+            cv = tk.Canvas(box, bg=P["bg"], highlightthickness=0, height=330, width=640)
+            sb = ttk.Scrollbar(box, orient="vertical", command=cv.yview)
+            inner = ttk.Frame(cv)
+            inner.bind("<Configure>", lambda _e: cv.configure(scrollregion=cv.bbox("all")))
+            cv.create_window((0, 0), window=inner, anchor="nw")
+            cv.configure(yscrollcommand=sb.set)
+            cv.pack(side="left", fill="both", expand=True)
+            sb.pack(side="right", fill="y")
+
+            def wheel(e):
+                d_ = e.delta if abs(e.delta) < 20 else e.delta // 120
+                cv.yview_scroll(-d_ if d_ else (1 if getattr(e, "num", 0) == 5 else -1), "units")
+            init = _svc.decode_checks(initial)
+            prev = prev or {}
+            check_vars, remark_vars = {}, {}
+            widgets = [cv, inner]
+            r, section = 0, None
+            for op, sec, what in _svc.LOTUS_CHECKS:
+                if sec != section:
+                    section = sec
+                    ttk.Label(inner, text=sec, style="Muted.TLabel").grid(row=r, column=0, columnspan=3, sticky="w",
+                                                                         pady=(6 if r else 0, 1))
+                    r += 1
+                check_vars[op] = tk.BooleanVar(value=op in init)
+                remark_vars[op] = tk.StringVar(value=init.get(op, ""))
+                cb_ = ttk.Checkbutton(inner, text=what, variable=check_vars[op])
+                cb_.grid(row=r, column=0, sticky="w", padx=(8, 0))
+                re_ = ttk.Entry(inner, textvariable=remark_vars[op], width=18)
+                re_.grid(row=r, column=1, sticky="w", padx=(8, 4), pady=1)
+                widgets += [cb_, re_]
+                if prev.get(op):                   # what was noted last time, e.g. the pad thickness then
+                    lb = ttk.Label(inner, text=f"last: {prev[op]}", style="Muted.TLabel")
+                    lb.grid(row=r, column=2, sticky="w", padx=(2, 6))
+                    widgets.append(lb)
+                # typing a remark ticks the line
+                remark_vars[op].trace_add("write", lambda *_a, op=op: remark_vars[op].get().strip()
+                                          and check_vars[op].set(True))
+                r += 1
+            for w_ in widgets:
+                w_.bind("<MouseWheel>", wheel)
+
+            def tick_all():
+                on = not all(v_.get() for v_ in check_vars.values())
+                for v_ in check_vars.values():
+                    v_.set(on)
+            ttk.Button(hdr, text="Tick all", command=tick_all).pack(side="right")
+            inner.update_idletasks()
+            cv.configure(width=inner.winfo_reqwidth() + 4)       # the whole row shows, remark box included
+
+            def get() -> str:
+                return _svc.encode_checks({op: remark_vars[op].get() for op in check_vars if check_vars[op].get()})
+            return frame, get
+
         def svc_done_dialog(it, index: int, odo: Optional[int], dot: Optional[str] = None, checklist: bool = False):
             """Record a service done: the date (today unless changed), the odometer, a note for the history, for new
             tires their DOT code (when `dot` isn't None), and for a scheduled service the Lotus checklist plus the other
@@ -6449,58 +6563,17 @@ def run_gui(initial_zip: Optional[str] = None):
             ttk.Label(frm, text=f"At (odometer, {u})").grid(row=2, column=0, sticky="w", pady=3)
             ttk.Entry(frm, textvariable=dv_odo, width=14).grid(row=2, column=1, sticky="w", padx=(10, 0), pady=3)
             row = 3
-            check_vars, remark_vars, also_vars = {}, {}, {}
+            also_vars = {}
             if checklist:
-                # the Lotus inspections (Service Notes section OI), each ticked when done, with a remark if any
-                hdr = ttk.Frame(frm)
-                hdr.grid(row=row, column=0, columnspan=2, sticky="we", pady=(12, 2))
-                ttk.Label(hdr, text="Lotus checklist — tick what was done, add a remark where useful:").pack(
-                    side="left")
-                box = ttk.Frame(frm)
-                box.grid(row=row + 1, column=0, columnspan=2, sticky="nsew")
-                cv = tk.Canvas(box, bg=P["bg"], highlightthickness=0, height=330, width=640)
-                sb = ttk.Scrollbar(box, orient="vertical", command=cv.yview)
-                inner = ttk.Frame(cv)
-                inner.bind("<Configure>", lambda _e: cv.configure(scrollregion=cv.bbox("all")))
-                cv.create_window((0, 0), window=inner, anchor="nw")
-                cv.configure(yscrollcommand=sb.set)
-                cv.pack(side="left", fill="both", expand=True)
-                sb.pack(side="right", fill="y")
-
-                def wheel(e):
-                    d_ = e.delta if abs(e.delta) < 20 else e.delta // 120
-                    cv.yview_scroll(-d_ if d_ else (1 if getattr(e, "num", 0) == 5 else -1), "units")
-                for w_ in (cv, inner):
-                    w_.bind("<MouseWheel>", wheel)
-                r = 0
-                section = None
-                for op, sec, what in _svc.LOTUS_CHECKS:
-                    if sec != section:
-                        section = sec
-                        ttk.Label(inner, text=sec, style="Muted.TLabel").grid(row=r, column=0, columnspan=2,
-                                                                             sticky="w", pady=(6 if r else 0, 1))
-                        r += 1
-                    check_vars[op] = tk.BooleanVar(value=False)
-                    remark_vars[op] = tk.StringVar()
-                    cb_ = ttk.Checkbutton(inner, text=what, variable=check_vars[op])
-                    cb_.grid(row=r, column=0, sticky="w", padx=(8, 0))
-                    re_ = ttk.Entry(inner, textvariable=remark_vars[op], width=18)
-                    re_.grid(row=r, column=1, sticky="w", padx=(8, 4), pady=1)
-                    # typing a remark ticks the line
-                    remark_vars[op].trace_add("write", lambda *_a, op=op: remark_vars[op].get().strip()
-                                              and check_vars[op].set(True))
-                    for w_ in (cb_, re_):
-                        w_.bind("<MouseWheel>", wheel)
-                    r += 1
-
-                def tick_all():
-                    on = not all(v_.get() for v_ in check_vars.values())
-                    for v_ in check_vars.values():
-                        v_.set(on)
-                ttk.Button(hdr, text="Tick all", command=tick_all).pack(side="right")
-                inner.update_idletasks()
-                cv.configure(width=inner.winfo_reqwidth() + 4)       # the whole row shows, remark box included
-                row += 2
+                prev_e = svc_last_checked(it.name)
+                if prev_e is not None and prev_e.note:
+                    ttk.Label(frm, text=f"Last scheduled service ({prev_e.when:%d %b %Y}): "
+                                        + prev_e.note.replace("\n", " · "), style="Muted.TLabel", wraplength=640,
+                              justify="left").grid(row=row, column=0, columnspan=2, sticky="w", pady=(12, 0))
+                    row += 1
+                panel, get_checks = checklist_panel(frm, prev=_svc.decode_checks(prev_e.checks) if prev_e else None)
+                panel.grid(row=row, column=0, columnspan=2, sticky="nsew", pady=(12, 0))
+                row += 1
                 # the other items with the same service: their own last done moves too
                 others = [(k, o) for k, o in enumerate(svc["items"]) if k != index]
                 if others:
@@ -6561,7 +6634,7 @@ def run_gui(initial_zip: Optional[str] = None):
                     messagebox.showerror(APP_NAME, "A DOT date code is 4 digits, week then year: 1422 = week 14 of "
                                                    "2022.", parent=dlg)
                     return
-                checks = _svc.encode_checks({op: remark_vars[op].get() for op in check_vars if check_vars[op].get()})
+                checks = get_checks() if checklist else ""
                 if checklist and not checks and not messagebox.askyesno(
                         APP_NAME, "Nothing on the checklist is ticked. Record the service anyway?", parent=dlg):
                     return
@@ -6579,14 +6652,18 @@ def run_gui(initial_zip: Optional[str] = None):
             dlg.wait_window()
             return out.get("v")
 
-        def svc_export(parent):
+        def svc_export(parent, to_print: bool = False):
             """The service record — current status and the full history — as a printable page (HTML: open it and
-            print, or print to PDF) or a CSV of the history."""
+            print, or print to PDF) or a CSV of the history. to_print: straight to the browser's print dialog."""
             today = datetime.now().date()
-            path = filedialog.asksaveasfilename(
-                parent=parent, title="Export the service record", defaultextension=".html",
-                initialfile=f"Service record {today:%Y-%m-%d}.html",
-                filetypes=[("Printable page (HTML)", "*.html"), ("Spreadsheet (CSV)", "*.csv")])
+            if to_print:
+                CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+                path = str(CONFIG_DIR / "Service record (print).html")
+            else:
+                path = filedialog.asksaveasfilename(
+                    parent=parent, title="Export the service record", defaultextension=".html",
+                    initialfile=f"Service record {today:%Y-%m-%d}.html",
+                    filetypes=[("Printable page (HTML)", "*.html"), ("Spreadsheet (CSV)", "*.csv")])
             if not path:
                 return
             u = svc["units"]
@@ -6643,19 +6720,150 @@ tr.overdue td:last-child{{color:#b42318;font-weight:600}} tr.soon td:last-child{
 <table><tr><th>Item</th><th>Details</th><th>Last done</th><th>Every</th><th>Next due</th><th>Status</th></tr>{''.join(rows) or '<tr><td colspan=6>No items.</td></tr>'}</table>
 <h2>History</h2>
 <table><tr><th>Date</th><th style="text-align:right">Odometer ({u})</th><th>Item</th><th>Note</th></tr>{hist or '<tr><td colspan=4>No services recorded yet.</td></tr>'}</table>
+{"<script>window.addEventListener('load',function(){setTimeout(function(){window.print()},300)})</script>" if to_print else ""}
 </body></html>"""
                     with open(path, "w", encoding="utf-8") as fh:
                         fh.write(page)
             except OSError as e:
                 messagebox.showerror(APP_NAME, f"Couldn't save the service record:\n{e}", parent=parent)
                 return
-            log(f"Service: record exported to {path}")
+            log("Service: record opened to print." if to_print else f"Service: record exported to {path}")
             if path.lower().endswith(".html"):
                 try:
                     import webbrowser
                     webbrowser.open(Path(path).resolve().as_uri())
                 except Exception:                            # noqa: BLE001
                     pass
+
+        def svc_sync_item(name: str, replaced=None) -> None:
+            """After the history of `name` changed: the item's last done follows its newest entry when that is newer
+            than what the item has, or when the entry that was its last done (`replaced`) was edited."""
+            import dataclasses as _dc
+            for k, it in enumerate(svc["items"]):
+                if it.name.casefold() != name.casefold():
+                    continue
+                mine = [e for e in svc["history"] if e.item.casefold() == name.casefold()
+                        and (e.odo is not None or not it.every_odo)]   # by distance: only entries with a reading
+                if not mine:
+                    return
+                newest = mine[-1]
+                was_last = replaced is not None and it.done_date == replaced.when and it.done_odo == replaced.odo
+                newer = it.done_date is None or (newest.when, newest.odo or -1) > (it.done_date, it.done_odo or -1)
+                if (was_last or newer) and (it.done_date, it.done_odo) != (newest.when, newest.odo):
+                    svc["items"][k] = _dc.replace(it, done_date=newest.when, done_odo=newest.odo)
+                    svc_save_local()
+                    log(f"Service: '{it.name}' last done is now {newest.when:%d %b %Y}"
+                        + (f" · {newest.odo:,} {svc['units']}" if newest.odo is not None else "")
+                        + " (the newest in its history).")
+                return
+
+        def svc_entry_dialog(parent, title: str, entry=None, item: str = "", names=()):
+            """Add (entry None) or edit one history entry: item, date, odometer, notes and — for a scheduled service —
+            the Lotus checklist. The new HistoryEntry, or None if cancelled."""
+            d2 = tk.Toplevel(parent)
+            d2.title(title)
+            d2.configure(bg=P["bg"])
+            d2.transient(parent)
+            f2 = ttk.Frame(d2, padding=14)
+            f2.pack(fill="both", expand=True)
+            u = svc["units"]
+            v_item = tk.StringVar(value=entry.item if entry else item)
+            v_date = tk.StringVar(value=entry.when.isoformat() if entry else "")
+            v_odo = tk.StringVar(value="" if not entry or entry.odo is None else str(entry.odo))
+            ttk.Label(f2, text="Item").grid(row=0, column=0, sticky="w", pady=3)
+            ttk.Combobox(f2, textvariable=v_item, values=list(names), width=30,
+                         state="readonly" if entry else "normal").grid(row=0, column=1, sticky="w", padx=(10, 0),
+                                                                       pady=3)
+            ttk.Label(f2, text="Date (YYYY-MM-DD)").grid(row=1, column=0, sticky="w", pady=3)
+            ttk.Entry(f2, textvariable=v_date, width=16).grid(row=1, column=1, sticky="w", padx=(10, 0), pady=3)
+            ttk.Label(f2, text=f"Odometer ({u}, optional)").grid(row=2, column=0, sticky="w", pady=3)
+            ttk.Entry(f2, textvariable=v_odo, width=16).grid(row=2, column=1, sticky="w", padx=(10, 0), pady=3)
+            ttk.Label(f2, text="Notes (optional)", style="Muted.TLabel").grid(row=3, column=0, columnspan=2,
+                                                                              sticky="w", pady=(10, 2))
+            note = note_box(f2, height=4)
+            note.grid(row=4, column=0, columnspan=2, sticky="we")
+            if entry and entry.note:
+                note.insert("1.0", entry.note)
+            # the checklist, shown while the item is a scheduled service
+            holder = ttk.Frame(f2)
+            holder.grid(row=5, column=0, columnspan=2, sticky="nsew")
+            panel = {"get": None, "for": None}
+
+            def show_checklist(*_a, rebuild=False):
+                name_ = _svc.clean_name(v_item.get())
+                want = _svc.is_scheduled_service(name_)
+                try:
+                    before = date_cls.fromisoformat(v_date.get().strip())
+                except ValueError:
+                    before = None
+                if want and (panel["for"] is None or rebuild):
+                    keep = panel["get"]() if panel["get"] else (entry.checks if entry else "")
+                    if panel["for"] is not None:
+                        panel["for"].destroy()
+                    # "last:" is the service before this one — none until its date is known
+                    prev_e = svc_last_checked(name_, before=before) if before else None
+                    fr, get = checklist_panel(holder, initial=keep,
+                                              prev=_svc.decode_checks(prev_e.checks) if prev_e else None)
+                    fr.pack(fill="both", expand=True, pady=(12, 0))
+                    panel.update({"get": get, "for": fr, "date": before})
+                elif not want and panel["for"] is not None:
+                    panel["for"].destroy()
+                    panel.update({"get": None, "for": None})
+
+            def date_changed(*_a):
+                try:
+                    d_ = date_cls.fromisoformat(v_date.get().strip())
+                except ValueError:
+                    return
+                if panel["for"] is not None and d_ != panel.get("date"):
+                    show_checklist(rebuild=True)
+            v_item.trace_add("write", show_checklist)
+            v_date.trace_add("write", date_changed)
+            show_checklist()
+            out = {}
+
+            def ok():
+                name_ = _svc.clean_name(v_item.get())
+                if not name_:
+                    messagebox.showerror(APP_NAME, "Give the item.", parent=d2)
+                    return
+                try:
+                    when = date_cls.fromisoformat(v_date.get().strip())
+                except ValueError:
+                    messagebox.showerror(APP_NAME, "Give the date as YYYY-MM-DD, e.g. 2025-04-18.", parent=d2)
+                    return
+                if when > datetime.now().date():
+                    messagebox.showerror(APP_NAME, "That date is in the future.", parent=d2)
+                    return
+                t = v_odo.get().strip().replace(",", "")
+                if t and not re.fullmatch(r"\d+(\.\d+)?", t):
+                    messagebox.showerror(APP_NAME, f"'{t}' isn't a number.", parent=d2)
+                    return
+                o_ = int(round(float(t))) if t else None
+                moved = entry is None or (when, o_) != (entry.when, entry.odo)
+                if o_ is not None and moved:
+                    if entry is not None:            # its own old reading isn't a reason to warn
+                        svc["history"] = [x for x in svc["history"] if x != entry]
+                    try:
+                        good = svc_odo_suspect(float(o_), d2, when)
+                    finally:
+                        if entry is not None:
+                            svc["history"] = _svc.merge_history(svc["history"], [entry])
+                    if not good:
+                        return
+                out["e"] = _svc.HistoryEntry(when=when, odo=o_, item=name_,
+                                             note=_svc.clean_note(note.get("1.0", "end")),
+                                             checks=panel["get"]() if panel["get"] else "")
+                d2.destroy()
+            b2 = ttk.Frame(f2)
+            b2.grid(row=6, column=0, columnspan=2, sticky="e", pady=(12, 0))
+            ttk.Button(b2, text="Cancel", command=d2.destroy).pack(side="right")
+            ttk.Button(b2, text="Save" if entry else "Add", style="Accent.TButton", command=ok).pack(side="right",
+                                                                                                padx=(0, 6))
+            d2.bind("<Escape>", lambda _e: d2.destroy())
+            d2.grab_set()
+            d2.wait_window()
+            return out.get("e")
 
         def svc_history():
             """Every service done, newest first — all items, or one."""
@@ -6737,64 +6945,31 @@ tr.overdue td:last-child{{color:#b42318;font-weight:600}} tr.soon td:last-child{
                 show_detail()
 
             def add_past():
-                it = _svc.ServiceItem(name="" if show.get() == "All items" else show.get())
-                d2 = tk.Toplevel(dlg)
-                d2.title("Add a past service")
-                d2.configure(bg=P["bg"])
-                d2.transient(dlg)
-                f2 = ttk.Frame(d2, padding=14)
-                f2.pack(fill="both", expand=True)
-                vals = {k: tk.StringVar(value=v) for k, v in (("item", it.name), ("date", ""), ("odo", ""), ("note", ""))}
-                for r, (k, lab) in enumerate((("item", "Item"), ("date", "Date (YYYY-MM-DD)"),
-                                              ("odo", f"Odometer ({svc['units']}, optional)"), ("note", "Note (optional)"))):
-                    ttk.Label(f2, text=lab).grid(row=r, column=0, sticky="w", pady=3)
-                    if k == "item":
-                        ttk.Combobox(f2, textvariable=vals[k], values=names, width=30).grid(row=r, column=1, sticky="w",
-                                                                                          padx=(10, 0), pady=3)
-                    else:
-                        ttk.Entry(f2, textvariable=vals[k], width=40 if k == "note" else 16).grid(
-                            row=r, column=1, sticky="w", padx=(10, 0), pady=3)
+                name = "" if show.get() == "All items" else show.get()
+                e = svc_entry_dialog(dlg, "Add a past service", item=name, names=names)
+                if e is None:
+                    return
+                svc_record(e)
+                svc_sync_item(e.item)
+                fill()
+                svc_fill(svc_selected())
 
-                def ok():
-                    name = _svc.clean_name(vals["item"].get())
-                    try:
-                        when = date_cls.fromisoformat(vals["date"].get().strip())
-                    except ValueError:
-                        messagebox.showerror(APP_NAME, "Give the date as YYYY-MM-DD, e.g. 2025-04-18.", parent=d2)
-                        return
-                    t = vals["odo"].get().strip().replace(",", "")
-                    if t and not re.fullmatch(r"\d+(\.\d+)?", t):
-                        messagebox.showerror(APP_NAME, f"'{t}' isn't a number.", parent=d2)
-                        return
-                    if not name:
-                        messagebox.showerror(APP_NAME, "Give the item.", parent=d2)
-                        return
-                    if when > datetime.now().date():
-                        messagebox.showerror(APP_NAME, "That date is in the future.", parent=d2)
-                        return
-                    if t and not svc_odo_suspect(float(t), d2, when):
-                        return
-                    o_ = int(round(float(t))) if t else None
-                    svc_record(_svc.HistoryEntry(when=when, odo=o_, item=name,
-                                                 note=_svc.clean_note(vals["note"].get())))
-                    for k, it in enumerate(svc["items"]):
-                        if it.name.casefold() == name.casefold() and (it.done_date is None or when > it.done_date):
-                            if it.every_odo and o_ is None:
-                                break        # it goes by distance: without a reading it can't be its last done
-                            import dataclasses as _dc
-                            svc["items"][k] = _dc.replace(it, done_date=when, done_odo=o_)
-                            svc_save_local()
-                            log(f"Service: '{it.name}' last done is now {when:%d %b %Y}"
-                                + (f" · {o_:,} {svc['units']}" if o_ is not None else "") + " (the newest in its history).")
-                            break
-                    d2.destroy()
-                    fill()
-                    svc_fill(svc_selected())
-                b2 = ttk.Frame(f2)
-                b2.grid(row=4, column=0, columnspan=2, sticky="e", pady=(12, 0))
-                ttk.Button(b2, text="Cancel", command=d2.destroy).pack(side="right")
-                ttk.Button(b2, text="Add", style="Accent.TButton", command=ok).pack(side="right", padx=(0, 6))
-                d2.grab_set()
+            def edit_entry():
+                s_ = tv.selection()
+                if not s_ or s_[0] == "none":
+                    messagebox.showinfo(APP_NAME, "Pick the entry to edit first.", parent=dlg)
+                    return
+                old = shown[int(s_[0])]
+                new = svc_entry_dialog(dlg, "Edit service entry", entry=old, names=names)
+                if new is None or new == old:
+                    return
+                svc["history"] = [x for x in svc["history"] if x != old]
+                svc["removed"].add(hist_key(old))           # (so the GARW's copy doesn't bring the old one back)
+                svc_save_removed()
+                svc_record(new)
+                svc_sync_item(new.item, replaced=old)
+                fill()
+                svc_fill(svc_selected())
 
             def remove():
                 s_ = tv.selection()
@@ -6836,8 +7011,11 @@ tr.overdue td:last-child{{color:#b42318;font-weight:600}} tr.soon td:last-child{
             bar = ttk.Frame(frm)
             bar.pack(fill="x", pady=(8, 0))
             ttk.Button(bar, text="Add a past service…", command=add_past).pack(side="left")
+            ttk.Button(bar, text="Edit entry…", command=edit_entry).pack(side="left", padx=(6, 0))
             ttk.Button(bar, text="Remove entry", command=remove).pack(side="left", padx=(6, 0))
-            ttk.Button(bar, text="Export…", command=lambda: svc_export(dlg)).pack(side="left", padx=(18, 0))
+            ttk.Button(bar, text="Print…", command=lambda: svc_export(dlg, to_print=True)).pack(side="left",
+                                                                                              padx=(18, 0))
+            ttk.Button(bar, text="Export…", command=lambda: svc_export(dlg)).pack(side="left", padx=(6, 0))
             ttk.Button(bar, text="Close", command=dlg.destroy).pack(side="right")
             ttk.Label(frm, style="Muted.TLabel", wraplength=760, justify="left",
                       text="Every service of each item: each Done today, the last done of items you add or edit, and "
@@ -6846,6 +7024,7 @@ tr.overdue td:last-child{{color:#b42318;font-weight:600}} tr.soon td:last-child{
                            f"Save to GARW, on the unit as {_svc.HISTORY_FILE} so it travels with the car (the IC7 "
                            "doesn't read it).").pack(anchor="w", pady=(8, 0))
             cb.bind("<<ComboboxSelected>>", fill)
+            tv.bind("<Double-1>", lambda _e: edit_entry())
             fill()
 
         def svc_remove():
