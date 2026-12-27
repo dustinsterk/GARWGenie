@@ -11,7 +11,7 @@ The list lives on the unit as /opt/IC7/service.txt, one item per line:
 
 Any column may be empty. GARW Genie edits it; the IC7 firmware reads it at ignition-on and shows items due by
 the odometer (done odo + every odo, warned warn odo ahead) in its warning overlay. The IC7 has no clock, so it
-ignores the date columns: those rules (oil once a year even under the mileage, brake fluid every 2 years, tire
+ignores the date columns: those rules (oil every 6 months even under the mileage, brake fluid every 2 years, tire
 age) are checked in GARW Genie only, against the computer's date.
 """
 from __future__ import annotations
@@ -69,21 +69,24 @@ def clean_dot(code: str) -> str:
     return re.sub(r"\D", "", code or "")[-4:]
 
 
-#: ready-made items: (name, every miles, every months, warn miles, warn days). Generic intervals — the car's own
-#: service schedule wins; every value can be changed after adding.
+#: ready-made items: (name, every miles, every months, warn miles, warn days). The Lotus Elise schedule (Lotus Service
+#: Notes, section OI: a service every 7,500 miles or 6 months, whichever comes first), plus a few items it leaves to
+#: the owner; every value can be changed after adding.
 PRESETS: List[Tuple[str, Optional[int], Optional[int], Optional[int], Optional[int]]] = [
-    ("Engine oil & filter", 5000, 12, 500, 30),
-    ("Gearbox oil", 30000, 48, 1000, 60),
-    ("Differential oil", 30000, 48, 1000, 60),
-    ("Brake fluid", None, 24, None, 30),
-    ("Clutch fluid", None, 24, None, 30),
+    ("Scheduled service", 7500, 6, 500, 30),             # the full inspection: suspension, toe links, brakes, belt…
+    ("Engine oil & filter", 7500, 6, 500, 30),           # Lotus: 4,000 miles / 6 months in special conditions
+    ("Gearbox oil (check level)", 22500, None, 1000, None),
+    ("Gearbox & differential oil", 45000, 72, 2000, 60),  # one change: the transaxle's diff shares the gearbox oil
+    ("Brake & clutch fluid", None, 12, None, 30),         # one change: the clutch shares the brake fluid
     ("Coolant", None, 48, None, 60),
-    ("Spark plugs", 30000, 48, 1000, 60),
-    ("Air filter", 15000, 24, 500, 30),
-    ("Cambelt / timing belt", 60000, 60, 2000, 90),
-    ("Tire rotation", 5000, None, 500, None),
+    ("Spark plugs", 30000, 72, 1000, 60),
+    ("Air filter", 30000, None, 1000, None),
+    ("Alarm fob battery", None, 12, None, 30),
+    ("Cambelt (K-series)", 54000, 48, 2000, 90),          # Rover K-series cars; Toyota engines have a chain
     ("Tires (fitted)", None, 72, None, 60),
-    ("Brake pads (check)", 10000, 12, 500, 30),
+    ("Brake pads (check)", 4000, None, 500, None),        # Lotus: every service, 4,000 miles in special conditions
+    ("Brake pads (replace)", 20000, None, 1000, None),
+    ("Brake discs (replace)", 40000, None, 2000, None),
     ("Alignment check", 12000, 12, 500, 30),
 ]
 
@@ -143,7 +146,7 @@ def parse_service(text: str) -> Tuple[str, List[ServiceItem]]:
             continue
         items.append(ServiceItem(name=name, done_odo=_int(f[1]), done_date=_date(f[2]), every_odo=_int(f[3]),
                                  every_months=_int(f[4]), warn_odo=_int(f[5]), warn_days=_int(f[6]),
-                                 dot=clean_dot(f[7]), details=clean_note(f[8])))
+                                 dot=clean_dot(f[7]), details=clean_line(f[8])))
     return units, items
 
 
@@ -156,7 +159,7 @@ def format_service(units: str, items: List[ServiceItem]) -> str:
     for it in items:
         line = "|".join([clean_name(it.name), s(it.done_odo), s(it.done_date), s(it.every_odo),
                          s(it.every_months), s(it.warn_odo), s(it.warn_days), clean_dot(it.dot),
-                         clean_note(it.details)]).rstrip("|")
+                         clean_line(it.details)]).rstrip("|")
         out.append((line if "|" in line else line + "|") + "\n")     # a name alone still reads back as an item
     return "".join(out)
 
@@ -188,7 +191,7 @@ class Due:
     text: str = ""                     # "overdue by 120 mi", "due in 21 days", "due at 50,200 mi or 1 Nov 2027"
 
 
-def missing(it: ServiceItem) -> str:
+def missing(it: ServiceItem, units: str = "") -> str:
     """What an item needs before its rules can be checked ('' when nothing): a months rule needs the date it was last
     done, a distance rule the odometer reading."""
     need = []
@@ -202,7 +205,7 @@ def missing(it: ServiceItem) -> str:
         return "add the date and odometer reading it was last done"
     return ("add the date it was last done" if need[0] == "the date" else
             "add the odometer reading it was last done at") + \
-        (f" (every {it.every_months} months)" if need[0] == "the date" else f" (every {it.every_odo:,})")
+        (f" (every {it.every_months} months)" if need[0] == "the date" else f" (every {it.every_odo:,}{' ' + units if units else ''})")
 
 
 def due(it: ServiceItem, odo: Optional[float], today: Optional[date], units: str = "mi") -> Due:
@@ -219,7 +222,7 @@ def due(it: ServiceItem, odo: Optional[float], today: Optional[date], units: str
         if today is not None:
             d.left_days = (d.due_date - today).days
     if d.due_odo is None and d.due_date is None:
-        d.text = missing(it) or "no interval"
+        d.text = missing(it, units) or "no interval"
         return d
     over = [x for x in (d.left_odo, d.left_days) if x is not None and x <= 0]
     soon_odo = d.left_odo is not None and d.left_odo <= (it.warn_odo or 0)
@@ -262,7 +265,7 @@ def due(it: ServiceItem, odo: Optional[float], today: Optional[date], units: str
 #:     date | odometer | item | note
 HISTORY_FILE = "/opt/IC7/service_history.txt"
 HISTORY_HEADER = ("# GARW service history - written by GARW Genie (the IC7 doesn't read it).\n"
-                  "# date | odometer | item | note\n")
+                  "# date | odometer | item | note | checks (a scheduled service's checklist: op=remark;...)\n")
 
 
 @dataclass(frozen=True)
@@ -271,10 +274,31 @@ class HistoryEntry:
     odo: Optional[int]
     item: str
     note: str = ""
+    checks: str = ""       # a scheduled service's checklist: encode_checks() of the operations done
+
+
+def clean_line(text: str) -> str:
+    """One line of free text for the file (item details)."""
+    return re.sub(r"\s+", " ", (text or "").replace("|", "/")).strip()[:200]
+
+
+NOTE_MAX = 2000
 
 
 def clean_note(note: str) -> str:
-    return re.sub(r"\s+", " ", (note or "").replace("|", "/")).strip()[:200]
+    """A service's note: may run to several lines (kept as \\n in the file)."""
+    lines = [re.sub(r"[ \t]+", " ", ln.replace("|", "/")).strip()
+             for ln in (note or "").replace("\r", "").replace("\\n", "\n").split("\n")]
+    while lines and not lines[-1]:
+        lines.pop()
+    while lines and not lines[0]:
+        lines.pop(0)
+    return "\n".join(lines)[:NOTE_MAX]
+
+
+def note_first_line(note: str) -> str:
+    first, _, rest = (note or "").partition("\n")
+    return first + (" …" if rest.strip() else "")
 
 
 def parse_history(text: str) -> Tuple[str, List[HistoryEntry]]:
@@ -289,11 +313,12 @@ def parse_history(text: str) -> Tuple[str, List[HistoryEntry]]:
             if eq and k.strip().lower() == "units" and v.strip().lower() in ("mi", "km"):
                 units = v.strip().lower()
             continue
-        f = (line.split("|", 3) + [""] * 4)[:4]
+        f = (line.split("|", 4) + [""] * 5)[:5]
         when, name = _date(f[0]), clean_name(f[2])
         if when is None or not name:
             continue
-        out.append(HistoryEntry(when=when, odo=_int(f[1]), item=name, note=clean_note(f[3])))
+        out.append(HistoryEntry(when=when, odo=_int(f[1]), item=name, note=clean_note(f[3]),
+                                checks=encode_checks(decode_checks(f[4]))))
     return units, sort_history(out)
 
 
@@ -305,7 +330,7 @@ def format_history(units: str, entries: List[HistoryEntry]) -> str:
     out = [HISTORY_HEADER, f"units={'km' if units == 'km' else 'mi'}\n"]
     for e in sort_history(entries):
         out.append("|".join([e.when.isoformat(), "" if e.odo is None else str(e.odo), clean_name(e.item),
-                             clean_note(e.note)]) + "\n")
+                             clean_note(e.note).replace("\n", "\\n"), e.checks]).rstrip("|") + "\n")
     return "".join(out)
 
 
@@ -341,3 +366,72 @@ def merge_duplicates(items: list) -> tuple:
             merged.append(group[0].name)
         out.append(max(group, key=newest))
     return out, merged
+
+
+
+# ---------------------------------------------------------------- the Lotus schedule
+#: the items of the Lotus Elise schedule (Lotus Service Notes, section OI) — 'Add the Lotus schedule' adds these
+LOTUS_SCHEDULE = ("Scheduled service", "Engine oil & filter", "Gearbox oil (check level)", "Gearbox & differential oil",
+                  "Brake & clutch fluid", "Coolant", "Spark plugs", "Air filter", "Alarm fob battery")
+
+#: the inspections of each scheduled service (7,500 miles or 6 months), by the Lotus operation number:
+#: (op, section, what). The renewals with their own intervals (oil, plugs, filters, fluids) are items of their own.
+LOTUS_CHECKS: List[Tuple[str, str, str]] = [
+    ("3", "Lubrication", "Inspect engine & transmission for oil leaks"),
+    ("9", "Engine", "Inspect auxiliary drive belt condition"),
+    ("10", "Engine", "Inspect integrity of fuel system"),
+    ("12", "Cooling", "Inspect radiator & oil cooler hoses / pipework for damage or leaks; clean the finning"),
+    ("13", "Cooling", "Check coolant level"),
+    ("15", "Brakes", "Inspect parking brake adjustment"),
+    ("16", "Brakes", "Inspect brake pad thickness & disc condition"),
+    ("17", "Brakes", "Inspect brake hoses, pipes & hydraulic units"),
+    ("18", "Brakes", "Check brake fluid level"),
+    ("20", "Steering & suspension", "Check front & rear suspension, incl. free articulation of rear toe-link ball joints"),
+    ("21", "Steering & suspension", "Check torque of rear toe-link inboard fixing (50 Nm) — Lotus: first service"),
+    ("22", "Steering & suspension", "Inspect dampers for leaks and performance"),
+    ("23", "Steering & suspension", "Inspect front & rear wheel bearings for play"),
+    ("24", "Steering & suspension", "Inspect condition of drive shaft gaiters"),
+    ("25", "Steering & suspension", "Inspect steering ball joints & gaiters"),
+    ("26", "Steering & suspension", "Inspect free play at steering wheel"),
+    ("27", "Wheels & tires", "Inspect tire condition & set pressures"),
+    ("28", "Electrical", "Check battery & terminals for security & condition"),
+    ("29", "Electrical", "Inspect operation of all lights"),
+    ("30", "Body", "Inspect adjustment of hinges and latches"),
+    ("31", "Body", "Inspect operation & condition of seat belts"),
+    ("32", "Body", "Lift footwell mats, clean & dry floor"),
+    ("33", "Body", "Inspect wiper operation & top up washer reservoir"),
+]
+CHECK_TEXT = {op: what for op, _sec, what in LOTUS_CHECKS}
+
+
+def is_scheduled_service(name: str) -> bool:
+    """The item whose Done gets the Lotus checklist (a scheduled / annual / full service)."""
+    return bool(re.search(r"\b(scheduled|annual|full|major|minor)\s+service\b|^service$", name or "", re.I))
+
+
+def _clean_remark(t: str) -> str:
+    return re.sub(r"\s+", " ", re.sub(r"[|;=]", "/", t or "")).strip()[:120]
+
+
+def encode_checks(done: dict) -> str:
+    """{op: remark} of the operations done → 'op=remark;op=;…' (the history file's fifth column)."""
+    return ";".join(f"{re.sub(r'[^0-9A-Za-z]', '', str(op))}={_clean_remark(r)}" for op, r in done.items()
+                    if re.sub(r'[^0-9A-Za-z]', '', str(op)))
+
+
+def decode_checks(text: str) -> dict:
+    out = {}
+    for part in (text or "").split(";"):
+        op, eq, remark = part.partition("=")
+        op = re.sub(r"[^0-9A-Za-z]", "", op)
+        if op:
+            out[op] = _clean_remark(remark)
+    return out
+
+
+def checks_lines(checks: str) -> List[str]:
+    """The checklist as readable lines: '✓ Check brake fluid level — topped up'."""
+    out = []
+    for op, remark in decode_checks(checks).items():
+        out.append(f"✓ {CHECK_TEXT.get(op, 'Op ' + op)}" + (f" — {remark}" if remark else ""))
+    return out
