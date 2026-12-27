@@ -114,7 +114,7 @@ except Exception as _e:  # pragma: no cover — not just ImportError: a broken d
     PARAMIKO_ERROR = f"{type(_e).__name__}: {_e}"
 
 APP_NAME = "GARW Genie"
-APP_VERSION = "6.4.0"
+APP_VERSION = "6.4.1"
 
 TARGET_SSID = "GARW"
 WIFI_PASSWORD = "garwicxX"      # the unit's own hotspot; editable in the header
@@ -5925,6 +5925,27 @@ def run_gui(initial_zip: Optional[str] = None):
         svc["removed"].discard(hist_key(entry))
         svc_save_history()
 
+    def svc_seed_history() -> int:
+        """Each item's last service in the history too: lists made before the history existed (or read from a GARW)
+        have last-done dates the history never saw. Not for an entry removed here on purpose. Returns how many."""
+        have = {(e.item, e.when) for e in svc["history"]}
+        new = [_svc.HistoryEntry(when=it.done_date, odo=it.done_odo, item=it.name)
+               for it in svc["items"] if it.done_date is not None and (it.name, it.done_date) not in have]
+        new = [e for e in new if hist_key(e) not in svc["removed"]]
+        if new:
+            svc["history"] = _svc.merge_history(svc["history"], new)
+            svc_save_history()
+        return len(new)
+
+    def svc_merge_duplicates() -> None:
+        """The same item more than once (added again instead of Done today): keep its latest service only; the
+        older ones stay in the history."""
+        svc["items"], merged = _svc.merge_duplicates(svc["items"])
+        if merged:
+            svc_save_local()
+            log("Service: " + ", ".join(f"'{n}'" for n in merged) + " was in the list more than once — kept the "
+                "latest service; the older ones are in its history. Use Done today to record a new one.")
+
     def svc_merge_remote_history(raw: Optional[bytes]) -> int:
         """Fold the GARW's history into this one (minus entries removed here). Returns how many were new."""
         if not raw:
@@ -5960,6 +5981,8 @@ def run_gui(initial_zip: Optional[str] = None):
     if _svc is not None:
         svc_load_local()
         svc_load_history()
+        svc_seed_history()
+        svc_merge_duplicates()
         svc_top = ttk.Frame(tab_svc)
         svc_top.pack(fill="x")
         ttk.Label(svc_top, text="Service reminders").pack(side="left")
@@ -6023,13 +6046,25 @@ def run_gui(initial_zip: Optional[str] = None):
             today = datetime.now().date()
             odo = svc_odo_value()
             u = svc["units"]
-            svc_today_lbl.configure(text=f"Today: {today:%d %b %Y}" + ("" if odo is not None else
+            last_odo = svc_last_odo()
+            odd = ""
+            if odo is not None and last_odo is not None:
+                if odo < last_odo:
+                    odd = f"   ·   ⚠ lower than the last reading on record ({last_odo:,} {u})"
+                elif odo > last_odo + (20000 if u == "mi" else 32000):
+                    odd = f"   ·   ⚠ {int(round(odo - last_odo)):,} {u} above the last reading on record — a typo?"
+            svc_today_lbl.configure(text=f"Today: {today:%d %b %Y}" + (odd if odo is not None else
                                                                         "   ·   enter the odometer to check distances"))
             svc_tv.delete(*svc_tv.get_children())
             rank = {"overdue": 0, "soon": 1, "ok": 2, "unknown": 3}
             counts = {"overdue": 0, "soon": 0}
-            for i, it in enumerate(svc["items"]):
-                d = _svc.due(it, odo, today, u)
+            # most urgent first: overdue, due soon, OK, then items without a rule; within each, the soonest first
+            dues = [(i, it, _svc.due(it, odo, today, u)) for i, it in enumerate(svc["items"])]
+            dues.sort(key=lambda t: (rank[t[2].state],
+                                     t[2].left_days if t[2].left_days is not None else 10 ** 6,
+                                     t[2].left_odo if t[2].left_odo is not None else 10 ** 9,
+                                     t[1].name.lower()))
+            for i, it, d in dues:
                 last = " · ".join(x for x in ((f"{it.done_odo:,} {u}" if it.done_odo is not None else ""),
                                               (f"{it.done_date:%d %b %Y}" if it.done_date else "")) if x) or "—"
                 every = " or ".join(x for x in ((f"{it.every_odo:,} {u}" if it.every_odo else ""),
@@ -6076,8 +6111,8 @@ def run_gui(initial_zip: Optional[str] = None):
             sel = svc_tv.selection()
             return int(sel[0]) if sel else None
 
-        def svc_edit_dialog(it, title: str):
-            """Edit one item; returns the edited copy, or None if cancelled."""
+        def svc_edit_dialog(it, title: str, index: Optional[int] = None):
+            """Edit one item (svc["items"][index], or a new one when None); returns the edited copy, or None."""
             dlg = tk.Toplevel(root)
             dlg.title(title)
             dlg.configure(bg=P["bg"])
@@ -6095,24 +6130,45 @@ def run_gui(initial_zip: Optional[str] = None):
                       ("details", "Details (optional)", it.details),
                       ("dot", "Tire DOT date code (WWYY)", it.dot)]
             vars_ = {}
+            dot_widgets = []
             for r, (k, lab, val) in enumerate(fields):
-                ttk.Label(frm, text=lab).grid(row=r, column=0, sticky="w", pady=3)
+                lw = ttk.Label(frm, text=lab)
+                lw.grid(row=r, column=0, sticky="w", pady=3)
                 v = tk.StringVar(value=val)
-                ttk.Entry(frm, textvariable=v, width=30 if k in ("name", "details") else 14).grid(
-                    row=r, column=1, sticky="w", padx=(10, 0), pady=3)
+                ew = ttk.Entry(frm, textvariable=v, width=30 if k in ("name", "details") else 14)
+                ew.grid(row=r, column=1, sticky="w", padx=(10, 0), pady=3)
                 vars_[k] = v
-            ttk.Label(frm, style="Muted.TLabel", wraplength=380, justify="left",
-                      text="Leave a box empty when it doesn't apply — e.g. brake fluid goes by months only, tire "
-                           "rotation by distance only. Details: oil grade, tire brand / size / position… For tires, "
-                           "the DOT date code is the last 4 digits on the sidewall (1422 = week 14 of 2022): the "
-                           "'every N months' age then counts from when they were made, not fitted.").grid(row=len(fields), column=0, columnspan=2, sticky="w",
-                                                              pady=(8, 0))
+                if k == "dot":
+                    dot_widgets = [lw, ew]
+            hint = ttk.Label(frm, style="Muted.TLabel", wraplength=380, justify="left")
+            hint.grid(row=len(fields), column=0, columnspan=2, sticky="w", pady=(8, 0))
+
+            def tire_fields(*_a):
+                """The DOT date code only for tire items (follows the name as it's typed)."""
+                tire = _svc.is_tire(vars_["name"].get())
+                for w in dot_widgets:
+                    if tire:
+                        w.grid()
+                    else:
+                        w.grid_remove()
+                hint.configure(text="Leave a box empty when it doesn't apply — e.g. brake fluid goes by months only, "
+                                    "tire rotation by distance only. Details: oil grade, filter, tire brand / size…"
+                               + (" The DOT date code is the last 4 digits on the tire's sidewall (1422 = week 14 of "
+                                  "2022): the 'every N months' age then counts from when the tires were made, not "
+                                  "fitted." if tire else ""))
+            vars_["name"].trace_add("write", tire_fields)
+            tire_fields()
             out = {}
 
             def ok():
                 name = _svc.clean_name(vars_["name"].get())
                 if not name:
                     messagebox.showerror(APP_NAME, "Give the item a name.", parent=dlg)
+                    return
+                if any(k != index and o.name.casefold() == name.casefold() for k, o in enumerate(svc["items"])):
+                    messagebox.showerror(APP_NAME, f"'{name}' is already in the list. To record a new service of "
+                                                   "it, pick it and use Done today: one item per service, with "
+                                                   "every one kept in its history.", parent=dlg)
                     return
                 vals = {}
                 for k in ("done_odo", "every_odo", "every_months", "warn_odo", "warn_days"):
@@ -6127,7 +6183,7 @@ def run_gui(initial_zip: Optional[str] = None):
                 except ValueError:
                     messagebox.showerror(APP_NAME, f"'{t}' isn't a date — use YYYY-MM-DD, e.g. 2026-11-01.", parent=dlg)
                     return
-                dot = _svc.clean_dot(vars_["dot"].get())
+                dot = _svc.clean_dot(vars_["dot"].get()) if _svc.is_tire(name) else ""
                 if dot and _svc.dot_date(dot) is None:
                     messagebox.showerror(APP_NAME, f"'{vars_['dot'].get().strip()}' isn't a DOT date code — it's 4 "
                                                    "digits, week then year: 1422 = week 14 of 2022.", parent=dlg)
@@ -6148,6 +6204,15 @@ def run_gui(initial_zip: Optional[str] = None):
         from datetime import date as date_cls
 
         def svc_add(name: Optional[str]):
+            have = [k for k, o in enumerate(svc["items"]) if name and o.name.casefold() == name.casefold()]
+            if have:
+                if messagebox.askyesno(APP_NAME, f"'{name}' is already in the list. Record a new service of it "
+                                                 "(Done today) instead? Its earlier services stay in its history.",
+                                       parent=root):
+                    svc_tv.selection_set(str(have[0]))
+                    svc_tv.see(str(have[0]))
+                    svc_done()
+                return
             it = _svc.preset_item(name, svc["units"]) if name else _svc.ServiceItem(name="")
             new = svc_edit_dialog(it, "Add service item")
             if new:
@@ -6169,7 +6234,7 @@ def run_gui(initial_zip: Optional[str] = None):
                 messagebox.showinfo(APP_NAME, "Pick an item in the list first.", parent=root)
                 return
             old = svc["items"][i]
-            new = svc_edit_dialog(old, "Edit service item")
+            new = svc_edit_dialog(old, "Edit service item", i)
             if new:
                 svc["items"][i] = new
                 past = [e for e in svc["history"] if e.item == old.name]
@@ -6185,6 +6250,37 @@ def run_gui(initial_zip: Optional[str] = None):
                     svc_save_history()
                 svc_changed(i)
 
+        def svc_last_odo() -> Optional[int]:
+            """The highest odometer reading Genie has on record (items' last done and the history)."""
+            vals = [it.done_odo for it in svc["items"] if it.done_odo is not None] + \
+                   [e.odo for e in svc["history"] if e.odo is not None]
+            return max(vals) if vals else None
+
+        def svc_odo_suspect(odo: float, parent, when=None) -> bool:
+            """Ask about an odometer reading that looks like a typo, for a service on `when` (default today): lower
+            than a reading recorded on or before that date, higher than one recorded after it, or a big jump above
+            the last one. True = go ahead."""
+            when = when or datetime.now().date()
+            u = svc["units"]
+            jump = 20000 if u == "mi" else 32000
+            recs = [(it.done_date, it.done_odo) for it in svc["items"] if it.done_date and it.done_odo is not None]
+            recs += [(e.when, e.odo) for e in svc["history"] if e.odo is not None]
+            before = [o for d_, o in recs if d_ <= when]
+            after = [o for d_, o in recs if d_ > when]
+            lo = max(before) if before else None
+            hi = min(after) if after else None
+            n = f"{int(round(odo)):,} {u}"
+            msg = None
+            if lo is not None and odo < lo:
+                msg = f"{n} is lower than a reading recorded on or before that date ({lo:,} {u})."
+            elif hi is not None and odo > hi:
+                msg = f"{n} is higher than a reading recorded after that date ({hi:,} {u})."
+            elif lo is not None and hi is None and odo > lo + jump:
+                msg = f"{n} is {int(round(odo - lo)):,} {u} more than the last reading on record ({lo:,} {u})."
+            if msg is None:
+                return True
+            return messagebox.askyesno(APP_NAME, msg + " Use it anyway?", icon="warning", parent=parent)
+
         def svc_done():
             i = svc_selected()
             if i is None:
@@ -6192,62 +6288,91 @@ def run_gui(initial_zip: Optional[str] = None):
                 return
             it = svc["items"][i]
             odo = svc_odo_value()
-            if odo is None and it.every_odo:
-                messagebox.showinfo(APP_NAME, "Enter the odometer reading first (next to 'Odometer now'), so the next "
-                                              "service can be counted from it.", parent=root)
-                svc_odo_entry.focus_set()
-                return
-            today = datetime.now().date()
+            if odo is None:
+                odo = svc_last_odo()
             # new tires: ask for their DOT code (a tire item that has one, or the tires-fitted kind)
             ask_dot = bool(it.dot) or (_svc.is_tire(it.name) and bool(it.every_months))
-            got = svc_done_dialog(f"Mark '{it.name}' as done today ({today:%d %b %Y})"
-                                  + (f" at {int(round(odo)):,} {svc['units']}" if odo is not None else "") + "?",
-                                  dot=it.dot if ask_dot else None)
+            got = svc_done_dialog(it, None if odo is None else int(round(odo)), dot=it.dot if ask_dot else None)
             if got is None:
                 return
-            note, dot = got
-            done_odo = int(round(odo)) if odo is not None else None
+            when, done_odo, note, dot = got
             import dataclasses as _dc
-            svc["items"][i] = _dc.replace(it, done_odo=done_odo if done_odo is not None else it.done_odo,
-                                          done_date=today, dot=dot if ask_dot else it.dot)
+            if it.done_date is not None and when < it.done_date:
+                # an older service being filled in: into the history, but the item keeps its newer last-done
+                messagebox.showinfo(APP_NAME, f"Added to the history. '{it.name}' was last done more recently "
+                                              f"({it.done_date:%d %b %Y}), so its next due date stays as it is.",
+                                    parent=root)
+            else:
+                svc["items"][i] = _dc.replace(it, done_odo=done_odo if done_odo is not None else it.done_odo,
+                                              done_date=when, dot=dot if ask_dot else it.dot)
             if ask_dot and dot and dot != it.dot:
                 note = (note + " · " if note else "") + f"DOT {dot}"
-            svc_record(_svc.HistoryEntry(when=today, odo=done_odo, item=it.name, note=_svc.clean_note(note)))
+            svc_record(_svc.HistoryEntry(when=when, odo=done_odo, item=it.name, note=_svc.clean_note(note)))
+            if done_odo is not None and when == datetime.now().date() and svc_odo_value() is None:
+                svc_odo.set(str(done_odo))
             svc_changed(i)
 
-        def svc_done_dialog(question: str, dot: Optional[str] = None):
-            """Confirm a service done, with an optional note for the history (and, for new tires, their DOT code
-            when `dot` isn't None). (note, dot) — '' where left empty — or None if cancelled."""
+        def svc_done_dialog(it, odo: Optional[int], dot: Optional[str] = None):
+            """Record a service done: the date (today unless changed), the odometer, an optional note for the history,
+            and for new tires their DOT code (when `dot` isn't None). (date, odo or None, note, dot) or None."""
             dlg = tk.Toplevel(root)
-            dlg.title("Done today")
+            dlg.title("Service done")
             dlg.configure(bg=P["bg"])
             dlg.transient(root)
             frm = ttk.Frame(dlg, padding=14)
             frm.pack(fill="both", expand=True)
-            ttk.Label(frm, text=question, wraplength=420, justify="left").pack(anchor="w")
+            u = svc["units"]
+            ttk.Label(frm, text=f"Mark '{it.name}' as done:", wraplength=420, justify="left").grid(
+                row=0, column=0, columnspan=2, sticky="w")
+            dv_date = tk.StringVar(value=datetime.now().date().isoformat())
+            dv_odo = tk.StringVar(value="" if odo is None else str(odo))
+            ttk.Label(frm, text="Done on (YYYY-MM-DD)").grid(row=1, column=0, sticky="w", pady=(10, 3))
+            ttk.Entry(frm, textvariable=dv_date, width=14).grid(row=1, column=1, sticky="w", padx=(10, 0), pady=(10, 3))
+            ttk.Label(frm, text=f"At (odometer, {u})").grid(row=2, column=0, sticky="w", pady=3)
+            ttk.Entry(frm, textvariable=dv_odo, width=14).grid(row=2, column=1, sticky="w", padx=(10, 0), pady=3)
             ttk.Label(frm, text="Note for the history (optional) — e.g. oil and filter used, shop, cost:",
-                      style="Muted.TLabel", wraplength=420, justify="left").pack(anchor="w", pady=(10, 2))
+                      style="Muted.TLabel", wraplength=420, justify="left").grid(row=3, column=0, columnspan=2,
+                                                                                 sticky="w", pady=(10, 2))
             v = tk.StringVar()
             ent = ttk.Entry(frm, textvariable=v, width=56)
-            ent.pack(anchor="w", fill="x")
+            ent.grid(row=4, column=0, columnspan=2, sticky="we")
             dv = tk.StringVar(value=dot or "")
             if dot is not None:
                 ttk.Label(frm, text="The tires' DOT date code (last 4 digits on the sidewall, e.g. 1422 = week 14 of "
                                     "2022) — their age counts from it:", style="Muted.TLabel", wraplength=420,
-                          justify="left").pack(anchor="w", pady=(10, 2))
-                ttk.Entry(frm, textvariable=dv, width=8).pack(anchor="w")
+                          justify="left").grid(row=5, column=0, columnspan=2, sticky="w", pady=(10, 2))
+                ttk.Entry(frm, textvariable=dv, width=8).grid(row=6, column=0, sticky="w")
             out = {}
 
             def ok():
+                try:
+                    when = date_cls.fromisoformat(dv_date.get().strip())
+                except ValueError:
+                    messagebox.showerror(APP_NAME, "Give the date as YYYY-MM-DD, e.g. 2026-12-20.", parent=dlg)
+                    return
+                if when > datetime.now().date():
+                    messagebox.showerror(APP_NAME, "That date is in the future.", parent=dlg)
+                    return
+                t = dv_odo.get().strip().replace(",", "")
+                if t and not re.fullmatch(r"\d+(\.\d+)?", t):
+                    messagebox.showerror(APP_NAME, f"'{t}' isn't a number.", parent=dlg)
+                    return
+                odo_v = int(round(float(t))) if t else None
+                if odo_v is None and it.every_odo:
+                    messagebox.showerror(APP_NAME, f"'{it.name}' goes by distance: give the odometer reading, so the "
+                                                   "next service can be counted from it.", parent=dlg)
+                    return
+                if odo_v is not None and not svc_odo_suspect(odo_v, dlg, when):
+                    return
                 d_ = _svc.clean_dot(dv.get())
                 if dot is not None and d_ and _svc.dot_date(d_) is None:
                     messagebox.showerror(APP_NAME, "A DOT date code is 4 digits, week then year: 1422 = week 14 of "
                                                    "2022.", parent=dlg)
                     return
-                out["v"] = (v.get(), d_)
+                out["v"] = (when, odo_v, v.get(), d_)
                 dlg.destroy()
             btns = ttk.Frame(frm)
-            btns.pack(anchor="e", pady=(12, 0))
+            btns.grid(row=7, column=0, columnspan=2, sticky="e", pady=(12, 0))
             ttk.Button(btns, text="Cancel", command=dlg.destroy).pack(side="right")
             ttk.Button(btns, text="Mark done", style="Accent.TButton", command=ok).pack(side="right", padx=(0, 6))
             dlg.bind("<Return>", lambda _e: ok())
@@ -6359,6 +6484,9 @@ tr.overdue td:last-child{{color:#b42318;font-weight:600}} tr.soon td:last-child{
                 for k, e in enumerate(shown):
                     tv.insert("", "end", iid=str(k), values=(f"{e.when:%d %b %Y}",
                                                               "" if e.odo is None else f"{e.odo:,}", e.item, e.note))
+                if not shown:
+                    tv.insert("", "end", iid="none", values=("", "", "No services recorded yet",
+                                                             "Done today adds one; Add a past service… fills in older ones"))
                 count.configure(text=f"{len(shown)} service{'s' if len(shown) != 1 else ''}")
 
             def add_past():
@@ -6394,6 +6522,8 @@ tr.overdue td:last-child{{color:#b42318;font-weight:600}} tr.soon td:last-child{
                     if not name:
                         messagebox.showerror(APP_NAME, "Give the item.", parent=d2)
                         return
+                    if t and not svc_odo_suspect(float(t), d2, when):
+                        return
                     svc_record(_svc.HistoryEntry(when=when, odo=int(round(float(t))) if t else None, item=name,
                                                  note=_svc.clean_note(vals["note"].get())))
                     d2.destroy()
@@ -6407,18 +6537,39 @@ tr.overdue td:last-child{{color:#b42318;font-weight:600}} tr.soon td:last-child{
 
             def remove():
                 s_ = tv.selection()
-                if not s_:
+                if not s_ or s_[0] == "none":
                     return
                 e = shown[int(s_[0])]
+                is_last = any(it.name == e.item and it.done_date == e.when and it.done_odo == e.odo
+                              for it in svc["items"])
+                prev = [x for x in svc["history"] if x.item == e.item and x != e]
+                undo = ""
+                if is_last:
+                    undo = ("\n\nIt's the item's last service, so its last done goes back to "
+                            + (f"{prev[-1].when:%d %b %Y}" + (f" · {prev[-1].odo:,} {svc['units']}"
+                                                             if prev[-1].odo is not None else "") if prev
+                               else "not recorded") + ".")
                 if not messagebox.askyesno(APP_NAME, f"Remove this entry from the history?\n\n{e.when:%d %b %Y} · "
-                                           f"{e.item}" + (f" · {e.odo:,} {svc['units']}" if e.odo is not None else ""),
-                                           parent=dlg):
+                                           f"{e.item}" + (f" · {e.odo:,} {svc['units']}" if e.odo is not None else "")
+                                           + undo, parent=dlg):
                     return
                 svc["history"] = [x for x in svc["history"] if x != e]
                 svc["removed"].add(hist_key(e))
                 cfg["service_history_removed"] = sorted(svc["removed"])
                 save_config(cfg)
                 svc_save_history()
+                # undo: if that entry was the item's last service, its last-done goes back to the one before it
+                import dataclasses as _dc
+                for k, it in enumerate(svc["items"]):
+                    if it.name == e.item and it.done_date == e.when and it.done_odo == e.odo:
+                        prev = [x for x in svc["history"] if x.item == e.item]
+                        p_ = prev[-1] if prev else None
+                        svc["items"][k] = _dc.replace(it, done_date=p_.when if p_ else None,
+                                                      done_odo=p_.odo if p_ else None)
+                        log(f"Service: '{it.name}' last done set back to "
+                            + (f"{p_.when:%d %b %Y}" + (f" · {p_.odo:,} {svc['units']}" if p_.odo is not None else "")
+                               if p_ else "not recorded") + ".")
+                        svc_save_local()
                 fill()
                 svc_fill(svc_selected())
 
@@ -6485,6 +6636,8 @@ tr.overdue td:last-child{{color:#b42318;font-weight:600}} tr.soon td:last-child{
                             APP_NAME, "Replace the list here with the one on the GARW?", parent=root):
                         return
                     svc["units"], svc["items"] = _svc.parse_service(text)
+                    svc_seed_history()
+                    svc_merge_duplicates()
                     svc_units.set(svc["units"])
                     svc["synced"] = svc_text_hash(svc_text())
                     cfg["service_synced"] = svc["synced"]
@@ -6545,6 +6698,8 @@ tr.overdue td:last-child{{color:#b42318;font-weight:600}} tr.soon td:last-child{
         svc_btn_read.configure(command=svc_read)
         svc_btn_save.configure(command=svc_write)
         svc_tv.bind("<Double-1>", lambda _e: svc_edit())
+        if not svc_odo.get().strip() and svc_last_odo() is not None:
+            svc_odo.set(str(svc_last_odo()))      # the latest reading on record, until a newer one is typed
         svc_fill()
 
     def install_packages(pkgs: List[DashPackage], origin: str):

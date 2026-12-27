@@ -301,3 +301,25 @@ def convert_history(entries: List[HistoryEntry], from_units: str, to_units: str)
         return list(entries)
     k = KM_PER_MI if to_units == "km" else 1 / KM_PER_MI
     return [replace(e, odo=None if e.odo is None else int(round(e.odo * k))) for e in entries]
+
+
+def merge_duplicates(items: list) -> tuple:
+    """One item per name (any case): the same item added twice counts the old copy as overdue forever. Keeps each
+    name's latest service (highest odometer, then latest date) at its first position. (items, names merged)."""
+    def newest(it):
+        return (it.done_odo if it.done_odo is not None else -1, it.done_date or date.min)
+    best, order = {}, []
+    for it in items:
+        k = it.name.casefold()
+        if k not in best:
+            order.append(k)
+            best[k] = [it]
+        else:
+            best[k].append(it)
+    out, merged = [], []
+    for k in order:
+        group = best[k]
+        if len(group) > 1:
+            merged.append(group[0].name)
+        out.append(max(group, key=newest))
+    return out, merged
