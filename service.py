@@ -200,7 +200,9 @@ def missing(it: ServiceItem, units: str = "") -> str:
     if it.every_odo and it.done_odo is None:
         need.append("the odometer reading")
     if not need:
-        return "" if (it.every_odo or it.every_months) else "set how often it's due"
+        if it.every_odo or it.every_months or it.done_odo is not None or it.done_date is not None:
+            return ""          # all set — or a one-off job: done, nothing to repeat
+        return "set how often it's due"
     if len(need) == 2:
         return "add the date and odometer reading it was last done"
     return ("add the date it was last done" if need[0] == "the date" else
@@ -222,7 +224,7 @@ def due(it: ServiceItem, odo: Optional[float], today: Optional[date], units: str
         if today is not None:
             d.left_days = (d.due_date - today).days
     if d.due_odo is None and d.due_date is None:
-        d.text = missing(it, units) or "no interval"
+        d.text = missing(it, units) or "done — no repeat"
         return d
     over = [x for x in (d.left_odo, d.left_days) if x is not None and x <= 0]
     soon_odo = d.left_odo is not None and d.left_odo <= (it.warn_odo or 0)

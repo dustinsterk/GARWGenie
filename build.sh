@@ -40,6 +40,7 @@ pyinstaller --noconfirm --clean \
   --add-data "assets:assets" \
   --add-data "default_repos.txt:." \
   --add-data "TrackList.txt:." \
+  --add-data "dashes:dashes" \
   --hidden-import certifi \
   --hidden-import PIL._tkinter_finder \
   --collect-all imageio_ffmpeg \

@@ -114,7 +114,7 @@ except Exception as _e:  # pragma: no cover — not just ImportError: a broken d
     PARAMIKO_ERROR = f"{type(_e).__name__}: {_e}"
 
 APP_NAME = "GARW Genie"
-APP_VERSION = "6.4.6"
+APP_VERSION = "6.4.7"
 
 TARGET_SSID = "GARW"
 WIFI_PASSWORD = "garwicxX"      # the unit's own hotspot; editable in the header
@@ -1018,6 +1018,20 @@ def asset_path(name: str) -> Optional[Path]:
     if not getattr(sys, "frozen", False):
         candidates.append(Path(__file__).resolve().parent / ASSETS_DIR_NAME / name)
     return next((c for c in candidates if c.is_file()), None)
+
+
+BUNDLED_DASHES_DIR = "dashes"          # dashes shipped inside GARW Genie (e.g. ServiceDash)
+
+
+def bundled_dash_dir(name: str) -> Optional[Path]:
+    """A dash folder shipped with GARW Genie (next to the script / app, or inside a PyInstaller bundle)."""
+    candidates = [app_dir() / BUNDLED_DASHES_DIR / name]
+    bundle = getattr(sys, "_MEIPASS", None)
+    if bundle:
+        candidates.append(Path(bundle) / BUNDLED_DASHES_DIR / name)
+    if not getattr(sys, "frozen", False):
+        candidates.append(Path(__file__).resolve().parent / BUNDLED_DASHES_DIR / name)
+    return next((c for c in candidates if (c / f"{name}.qml").is_file()), None)
 
 
 def load_config() -> dict:
@@ -5733,6 +5747,7 @@ def run_gui(initial_zip: Optional[str] = None):
                 ui(fill_sys_tree, info)
                 ui(set_status, f"● GARW live  ·  {HOST}  ·  firmware " + (f"v{version:g}" if version else "v5+"), "ok")
                 log("All tabs refreshed from the unit.")
+                ui(lambda: svc_offer_dash("connected"))
             except AuthFailed as e:
                 mon["auth_failed"] = True
                 log(f"ERROR: {e}")
@@ -5798,7 +5813,11 @@ def run_gui(initial_zip: Optional[str] = None):
                     progress["value"] = done
                 elif kind == "call":
                     fn, a = payload
-                    fn(*a)
+                    try:
+                        fn(*a)
+                    except Exception as e:           # one failed update mustn't stop the pump (and every later one)
+                        FILE_LOG.exception("UI update %s failed", getattr(fn, "__name__", fn))
+                        log_q.put(("log", f"WARNING: a screen update failed ({type(e).__name__}: {e}) — see the log file."))
                 elif kind == "done":
                     state["busy"] = False
                     if state.get("marquee"):
@@ -5809,7 +5828,8 @@ def run_gui(initial_zip: Optional[str] = None):
                     set_buttons()
         except queue.Empty:
             pass
-        root.after(60, pump)
+        finally:
+            root.after(60, pump)
 
     def confirm(title, message) -> bool:
         result = {}
@@ -5976,6 +5996,78 @@ def run_gui(initial_zip: Optional[str] = None):
             svc_save_local()
             log("Service: " + ", ".join(f"'{n}'" for n in merged) + " was in the list more than once — kept the "
                 "latest service; the older ones are in its history. Use Done today to record a new one.")
+
+    SERVICE_DASH = "ServiceDash"
+
+    def svc_offer_dash(why: str = "connected") -> None:
+        """With service items in the list and the GARW connected, offer once per launch to install the bundled
+        ServiceDash screen if the unit doesn't have it ('Don't ask again' stops it for good)."""
+        if (not svc["items"] or cfg.get("service_dash_offer") == "never" or svc.get("dash_offered")
+                or not mon.get("unit")):
+            return
+        if SERVICE_DASH in installed or bundled_dash_dir(SERVICE_DASH) is None:
+            return
+        if state["busy"]:                        # after whatever is running now (e.g. reading the unit)
+            root.after(800, lambda: svc_offer_dash(why))
+            return
+        svc["dash_offered"] = True
+        dlg = tk.Toplevel(root)
+        dlg.title("Install ServiceDash?")
+        dlg.configure(bg=P["bg"])
+        dlg.transient(root)
+        frm = ttk.Frame(dlg, padding=16)
+        frm.pack(fill="both", expand=True)
+        ttk.Label(frm, text="Show your service reminders on the IC7?").pack(anchor="w")
+        ttk.Label(frm, wraplength=460, justify="left",
+                  text=f"You have {len(svc['items'])} service item{'s' if len(svc['items']) != 1 else ''} in GARW Genie. "
+                       "ServiceDash is a dash screen that lists them on the unit, most urgent first: overdue (red), "
+                       "due soon (amber) or OK by the odometer, and the month date-based items are due.\n\n"
+                       f"It installs like any other dash, into {LIBRARY_DIR}/{SERVICE_DASH}.").pack(anchor="w", pady=(8, 0))
+        out = {"v": None}
+
+        def pick(v):
+            out["v"] = v
+            dlg.destroy()
+        btns = ttk.Frame(frm)
+        btns.pack(fill="x", pady=(14, 0))
+        ttk.Button(btns, text="Don't ask again", command=lambda: pick("never")).pack(side="left")
+        ttk.Button(btns, text="Not now", command=lambda: pick("later")).pack(side="right")
+        ttk.Button(btns, text="Install ServiceDash", style="Accent.TButton",
+                   command=lambda: pick("install")).pack(side="right", padx=(0, 6))
+        dlg.bind("<Escape>", lambda _e: pick("later"))
+        dlg.grab_set()
+        dlg.wait_window()
+        if out["v"] == "never":
+            cfg["service_dash_offer"] = "never"
+            save_config(cfg)
+            log("Service: won't offer ServiceDash again (it's still in GARW Genie: Device Dashes → Install "
+                "from .zip/.enc… works with any copy).")
+        elif out["v"] == "install":
+            svc_install_dash()
+
+    def svc_install_dash() -> None:
+        """Install the bundled ServiceDash the same way as a dash zip, then say how to turn it on."""
+        src = bundled_dash_dir(SERVICE_DASH)
+        if src is None:
+            messagebox.showerror(APP_NAME, "ServiceDash isn't included in this copy of GARW Genie.", parent=root)
+            return
+        tmp = Path(tempfile.mkdtemp(prefix="garw_servicedash_"))
+        zpath = tmp / f"{SERVICE_DASH}.zip"
+        try:
+            with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED) as z:
+                for f in sorted(src.rglob("*")):
+                    if f.is_file() and not f.name.startswith("."):
+                        z.write(f, f"{SERVICE_DASH}/{f.relative_to(src).as_posix()}")
+            pkgs = validate_zip(str(zpath))
+        except (OSError, ValidationError) as e:
+            shutil.rmtree(tmp, ignore_errors=True)
+            messagebox.showerror(APP_NAME, f"ServiceDash couldn't be prepared: {e}", parent=root)
+            return
+        shutil.rmtree(tmp, ignore_errors=True)
+        note = ("To see it on the unit, make it an active screen: Device Dashes tab → Active screens… → choose "
+                "ServiceDash for one of the slots → Apply to device. It shows the list you save from the Service "
+                "tab (Save to GARW).")
+        start(lambda: install_packages(pkgs, "GARW Genie (built in)", note=note))
 
     def svc_merge_remote_history(raw: Optional[bytes]) -> int:
         """Fold the GARW's history into this one (minus entries removed here). Returns how many were new."""
@@ -7211,6 +7303,7 @@ tr.overdue td:last-child{{color:#b42318;font-weight:600}} tr.soon td:last-child{
                     cfg["service_synced"] = svc["synced"]
                     save_config(cfg)
                     svc_fill(svc_selected())
+                    svc_offer_dash("saved")
                 ui(done)
             start(worker)
 
@@ -7227,8 +7320,8 @@ tr.overdue td:last-child{{color:#b42318;font-weight:600}} tr.soon td:last-child{
             svc_odo.set(str(svc_last_odo()))      # the latest reading on record, until a newer one is typed
         svc_fill()
 
-    def install_packages(pkgs: List[DashPackage], origin: str):
-        """Shared install path for zip and GitHub sources."""
+    def install_packages(pkgs: List[DashPackage], origin: str, note: str = ""):
+        """Shared install path for zip and GitHub sources. `note` is added to the closing message."""
         warnings = [w for p in pkgs for w in p.warnings]
         if warnings and not confirm(APP_NAME, "There are validation warnings:\n\n"
                                     + "\n".join(warnings) + "\n\nInstall anyway?"):
@@ -7245,7 +7338,8 @@ tr.overdue td:last-child{{color:#b42318;font-weight:600}} tr.soon td:last-child{
         log("Done.")
         tail = {"restart": "\n\nThe GARW binary was restarted.", "reboot": "\n\nThe unit is rebooting.", "none": ""}[after_mode()]
         ui(lambda: messagebox.showinfo(
-            APP_NAME, f"Installed to {LIBRARY_DIR}/:\n  " + "\n  ".join(p.label for p in pkgs) + tail, parent=root))
+            APP_NAME, f"Installed to {LIBRARY_DIR}/:\n  " + "\n  ".join(p.label for p in pkgs) + tail
+            + (f"\n\n{note}" if note else ""), parent=root))
 
     # ---------- Install dashes from a .zip (button on the Device Dashes tab) ----------
     def install_zip(path: str):
