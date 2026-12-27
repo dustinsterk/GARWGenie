@@ -114,7 +114,7 @@ except Exception as _e:  # pragma: no cover — not just ImportError: a broken d
     PARAMIKO_ERROR = f"{type(_e).__name__}: {_e}"
 
 APP_NAME = "GARW Genie"
-APP_VERSION = "6.3.9"
+APP_VERSION = "6.4.0"
 
 TARGET_SSID = "GARW"
 WIFI_PASSWORD = "garwicxX"      # the unit's own hotspot; editable in the header
@@ -5892,12 +5892,49 @@ def run_gui(initial_zip: Optional[str] = None):
 
 
     # ---------------------------------------------------------------- Service reminders tab
-    # The car's service items (oil, brake fluid, tyres…), when each was last done and how often it's due. Kept here
+    # The car's service items (oil, brake fluid, tires…), when each was last done and how often it's due. Kept here
     # (~/.garw_genie/service.txt) and on the IC7 as /opt/IC7/service.txt, which the firmware reads at ignition-on to
     # warn by odometer when an item is due (see service.py). The IC7 has no clock, so the date rules (e.g. oil once a
     # year whatever the mileage) are checked here in Genie only.
     SVC_LOCAL = CONFIG_DIR / "service.txt"
-    svc = {"units": "mi", "items": [], "synced": cfg.get("service_synced", "")}
+    SVC_HIST_LOCAL = CONFIG_DIR / "service_history.txt"
+    svc = {"units": "mi", "items": [], "synced": cfg.get("service_synced", ""), "history": [],
+           # history entries removed here: kept out when the GARW's copy is merged back in
+           "removed": set(cfg.get("service_history_removed", []))}
+
+    def hist_key(e) -> str:
+        return f"{e.when.isoformat()}|{e.odo}|{e.item}|{e.note}"
+
+    def svc_save_history():
+        try:
+            CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+            SVC_HIST_LOCAL.write_text(_svc.format_history(svc["units"], svc["history"]), encoding="utf-8")
+        except OSError as e:
+            log(f"WARNING: couldn't save the service history here: {e}")
+
+    def svc_load_history():
+        try:
+            u, entries = _svc.parse_history(SVC_HIST_LOCAL.read_text(encoding="utf-8"))
+            svc["history"] = _svc.convert_history(entries, u, svc["units"])
+        except OSError:
+            pass
+
+    def svc_record(entry):
+        """Add one service to the history (kept for good, here and — on Save to GARW — on the unit)."""
+        svc["history"] = _svc.merge_history(svc["history"], [entry])
+        svc["removed"].discard(hist_key(entry))
+        svc_save_history()
+
+    def svc_merge_remote_history(raw: Optional[bytes]) -> int:
+        """Fold the GARW's history into this one (minus entries removed here). Returns how many were new."""
+        if not raw:
+            return 0
+        u, entries = _svc.parse_history(raw.decode("utf-8", "replace"))
+        entries = [e for e in _svc.convert_history(entries, u, svc["units"]) if hist_key(e) not in svc["removed"]]
+        before = len(svc["history"])
+        svc["history"] = _svc.merge_history(svc["history"], entries)
+        svc_save_history()
+        return len(svc["history"]) - before
 
     def svc_text() -> str:
         return _svc.format_service(svc["units"], svc["items"])
@@ -5922,6 +5959,7 @@ def run_gui(initial_zip: Optional[str] = None):
 
     if _svc is not None:
         svc_load_local()
+        svc_load_history()
         svc_top = ttk.Frame(tab_svc)
         svc_top.pack(fill="x")
         ttk.Label(svc_top, text="Service reminders").pack(side="left")
@@ -5933,7 +5971,7 @@ def run_gui(initial_zip: Optional[str] = None):
                   text="When each service item was last done and how often it's due. Saved to the GARW as "
                        f"{_svc.SERVICE_FILE}, for the IC7 to warn at ignition-on when an item is due by its odometer "
                        "(needs IC7 firmware that reads it). The IC7 has no clock, so the 'every N months' rules — oil "
-                       "once a year even under the mileage, brake fluid, tyre age — are checked here only. The "
+                       "once a year even under the mileage, brake fluid, tire age — are checked here only. The "
                        "intervals of the ready-made items are generic — use your car's own service schedule."
                   ).pack(anchor="w", pady=(4, 8))
         svc_row = ttk.Frame(tab_svc)
@@ -5948,10 +5986,10 @@ def run_gui(initial_zip: Optional[str] = None):
         svc_today_lbl = ttk.Label(svc_row, style="Muted.TLabel")
         svc_today_lbl.pack(side="left", padx=(18, 0))
 
-        svc_tv = ttk.Treeview(tab_svc, columns=("item", "last", "every", "next", "status"), show="headings",
+        svc_tv = ttk.Treeview(tab_svc, columns=("item", "details", "last", "every", "next", "status"), show="headings",
                               height=12, selectmode="browse")
-        for c, t, w, an in (("item", "Item", 200, "w"), ("last", "Last done", 190, "w"), ("every", "Every", 170, "w"),
-                            ("next", "Next due", 210, "w"), ("status", "Status", 230, "w")):
+        for c, t, w, an in (("item", "Item", 180, "w"), ("details", "Details", 200, "w"), ("last", "Last done", 170, "w"),
+                            ("every", "Every", 160, "w"), ("next", "Next due", 190, "w"), ("status", "Status", 220, "w")):
             svc_tv.heading(c, text=t)
             svc_tv.column(c, width=w, anchor=an, stretch=(c == "status"))
         svc_tv.pack(fill="both", expand=True)
@@ -5969,6 +6007,8 @@ def run_gui(initial_zip: Optional[str] = None):
         svc_btn_edit.pack(side="left", padx=(6, 0))
         svc_btn_del = ttk.Button(svc_bar, text="Remove")
         svc_btn_del.pack(side="left", padx=(6, 0))
+        svc_btn_hist = ttk.Button(svc_bar, text="History…")
+        svc_btn_hist.pack(side="left", padx=(18, 0))
         svc_note = ttk.Label(svc_bar, style="Muted.TLabel")
         svc_note.pack(side="right")
 
@@ -5999,10 +6039,14 @@ def run_gui(initial_zip: Optional[str] = None):
                 label = ("OK" if d.state == "ok" else d.text[:1].upper() + d.text[1:])
                 by_odo = d.left_odo is not None and d.left_odo <= (it.warn_odo or 0)
                 if d.state in ("overdue", "soon") and not by_odo:
-                    label += "  (by date: shown here, the IC7 warns by distance only)"
+                    label += "  (by date — Genie only)"
                 if d.state in counts:
                     counts[d.state] += 1
-                svc_tv.insert("", "end", iid=str(i), values=(it.name, last, every, nxt, label), tags=(d.state,))
+                made = _svc.dot_date(it.dot)
+                details = " · ".join(x for x in (it.details, (f"made {made:%b %Y} (DOT {it.dot})" if made else ""))
+                                     if x) or ""
+                svc_tv.insert("", "end", iid=str(i), values=(it.name, details, last, every, nxt, label),
+                              tags=(d.state,))
             if select is not None and str(select) in svc_tv.get_children():
                 svc_tv.selection_set(str(select))
                 svc_tv.see(str(select))
@@ -6011,6 +6055,14 @@ def run_gui(initial_zip: Optional[str] = None):
                 bits.append(f"{counts['overdue']} overdue")
             if counts["soon"]:
                 bits.append(f"{counts['soon']} due soon")
+            due_n = counts["overdue"] + counts["soon"]
+            try:
+                nb.tab(tab_svc, text=f"Service ({due_n} due)" if due_n else "Service")
+            except tk.TclError:
+                pass
+            if bits and not svc.get("nudged"):
+                svc["nudged"] = True               # once, at start-up: the overdue items without opening the tab
+                log(f"Service: {', '.join(bits)} — see the Service tab.")
             changed = svc_text_hash(svc_text()) != svc["synced"]
             svc_note.configure(text=(", ".join(bits) + ("   ·   " if bits else "") if bits else "")
                                + ("not saved to the GARW yet" if changed and svc["items"] else
@@ -6039,17 +6091,21 @@ def run_gui(initial_zip: Optional[str] = None):
                       ("every_odo", f"Every ({u})", "" if it.every_odo is None else str(it.every_odo)),
                       ("every_months", "Every (months)", "" if it.every_months is None else str(it.every_months)),
                       ("warn_odo", f"Warn this far ahead ({u})", "" if it.warn_odo is None else str(it.warn_odo)),
-                      ("warn_days", "Warn this many days ahead", "" if it.warn_days is None else str(it.warn_days))]
+                      ("warn_days", "Warn this many days ahead", "" if it.warn_days is None else str(it.warn_days)),
+                      ("details", "Details (optional)", it.details),
+                      ("dot", "Tire DOT date code (WWYY)", it.dot)]
             vars_ = {}
             for r, (k, lab, val) in enumerate(fields):
                 ttk.Label(frm, text=lab).grid(row=r, column=0, sticky="w", pady=3)
                 v = tk.StringVar(value=val)
-                ttk.Entry(frm, textvariable=v, width=30 if k == "name" else 14).grid(row=r, column=1, sticky="w",
-                                                                                    padx=(10, 0), pady=3)
+                ttk.Entry(frm, textvariable=v, width=30 if k in ("name", "details") else 14).grid(
+                    row=r, column=1, sticky="w", padx=(10, 0), pady=3)
                 vars_[k] = v
             ttk.Label(frm, style="Muted.TLabel", wraplength=380, justify="left",
-                      text="Leave a box empty when it doesn't apply — e.g. brake fluid goes by months only, tyre "
-                           "rotation by distance only.").grid(row=len(fields), column=0, columnspan=2, sticky="w",
+                      text="Leave a box empty when it doesn't apply — e.g. brake fluid goes by months only, tire "
+                           "rotation by distance only. Details: oil grade, tire brand / size / position… For tires, "
+                           "the DOT date code is the last 4 digits on the sidewall (1422 = week 14 of 2022): the "
+                           "'every N months' age then counts from when they were made, not fitted.").grid(row=len(fields), column=0, columnspan=2, sticky="w",
                                                               pady=(8, 0))
             out = {}
 
@@ -6071,7 +6127,13 @@ def run_gui(initial_zip: Optional[str] = None):
                 except ValueError:
                     messagebox.showerror(APP_NAME, f"'{t}' isn't a date — use YYYY-MM-DD, e.g. 2026-11-01.", parent=dlg)
                     return
-                out["item"] = _svc.ServiceItem(name=name, **vals)
+                dot = _svc.clean_dot(vars_["dot"].get())
+                if dot and _svc.dot_date(dot) is None:
+                    messagebox.showerror(APP_NAME, f"'{vars_['dot'].get().strip()}' isn't a DOT date code — it's 4 "
+                                                   "digits, week then year: 1422 = week 14 of 2022.", parent=dlg)
+                    return
+                out["item"] = _svc.ServiceItem(name=name, dot=dot, details=_svc.clean_note(vars_["details"].get()),
+                                               **vals)
                 dlg.destroy()
             btns = ttk.Frame(frm)
             btns.grid(row=len(fields) + 1, column=0, columnspan=2, sticky="e", pady=(12, 0))
@@ -6090,6 +6152,8 @@ def run_gui(initial_zip: Optional[str] = None):
             new = svc_edit_dialog(it, "Add service item")
             if new:
                 svc["items"].append(new)
+                if new.done_date is not None:
+                    svc_record(_svc.HistoryEntry(when=new.done_date, odo=new.done_odo, item=new.name))
                 svc_changed(len(svc["items"]) - 1)
 
         add_menu = tk.Menu(svc_btn_add, tearoff=0)
@@ -6104,9 +6168,21 @@ def run_gui(initial_zip: Optional[str] = None):
             if i is None:
                 messagebox.showinfo(APP_NAME, "Pick an item in the list first.", parent=root)
                 return
-            new = svc_edit_dialog(svc["items"][i], "Edit service item")
+            old = svc["items"][i]
+            new = svc_edit_dialog(old, "Edit service item")
             if new:
                 svc["items"][i] = new
+                past = [e for e in svc["history"] if e.item == old.name]
+                if new.name != old.name and past and messagebox.askyesno(
+                        APP_NAME, f"Move its {len(past)} history entr{'y' if len(past) == 1 else 'ies'} from "
+                                  f"'{old.name}' to '{new.name}' too?", parent=root):
+                    import dataclasses as _dc
+                    svc["history"] = _svc.sort_history([_dc.replace(e, item=new.name) if e.item == old.name else e
+                                                        for e in svc["history"]])
+                    svc["removed"].update(hist_key(e) for e in past)   # (so the GARW's copy doesn't bring them back)
+                    cfg["service_history_removed"] = sorted(svc["removed"])
+                    save_config(cfg)
+                    svc_save_history()
                 svc_changed(i)
 
         def svc_done():
@@ -6122,14 +6198,242 @@ def run_gui(initial_zip: Optional[str] = None):
                 svc_odo_entry.focus_set()
                 return
             today = datetime.now().date()
-            if not messagebox.askyesno(APP_NAME, f"Mark '{it.name}' as done today ({today:%d %b %Y})"
-                                       + (f" at {int(round(odo)):,} {svc['units']}" if odo is not None else "") + "?",
-                                       parent=root):
+            # new tires: ask for their DOT code (a tire item that has one, or the tires-fitted kind)
+            ask_dot = bool(it.dot) or (_svc.is_tire(it.name) and bool(it.every_months))
+            got = svc_done_dialog(f"Mark '{it.name}' as done today ({today:%d %b %Y})"
+                                  + (f" at {int(round(odo)):,} {svc['units']}" if odo is not None else "") + "?",
+                                  dot=it.dot if ask_dot else None)
+            if got is None:
                 return
-            svc["items"][i] = _svc.ServiceItem(name=it.name, done_odo=int(round(odo)) if odo is not None else it.done_odo,
-                                               done_date=today, every_odo=it.every_odo, every_months=it.every_months,
-                                               warn_odo=it.warn_odo, warn_days=it.warn_days)
+            note, dot = got
+            done_odo = int(round(odo)) if odo is not None else None
+            import dataclasses as _dc
+            svc["items"][i] = _dc.replace(it, done_odo=done_odo if done_odo is not None else it.done_odo,
+                                          done_date=today, dot=dot if ask_dot else it.dot)
+            if ask_dot and dot and dot != it.dot:
+                note = (note + " · " if note else "") + f"DOT {dot}"
+            svc_record(_svc.HistoryEntry(when=today, odo=done_odo, item=it.name, note=_svc.clean_note(note)))
             svc_changed(i)
+
+        def svc_done_dialog(question: str, dot: Optional[str] = None):
+            """Confirm a service done, with an optional note for the history (and, for new tires, their DOT code
+            when `dot` isn't None). (note, dot) — '' where left empty — or None if cancelled."""
+            dlg = tk.Toplevel(root)
+            dlg.title("Done today")
+            dlg.configure(bg=P["bg"])
+            dlg.transient(root)
+            frm = ttk.Frame(dlg, padding=14)
+            frm.pack(fill="both", expand=True)
+            ttk.Label(frm, text=question, wraplength=420, justify="left").pack(anchor="w")
+            ttk.Label(frm, text="Note for the history (optional) — e.g. oil and filter used, shop, cost:",
+                      style="Muted.TLabel", wraplength=420, justify="left").pack(anchor="w", pady=(10, 2))
+            v = tk.StringVar()
+            ent = ttk.Entry(frm, textvariable=v, width=56)
+            ent.pack(anchor="w", fill="x")
+            dv = tk.StringVar(value=dot or "")
+            if dot is not None:
+                ttk.Label(frm, text="The tires' DOT date code (last 4 digits on the sidewall, e.g. 1422 = week 14 of "
+                                    "2022) — their age counts from it:", style="Muted.TLabel", wraplength=420,
+                          justify="left").pack(anchor="w", pady=(10, 2))
+                ttk.Entry(frm, textvariable=dv, width=8).pack(anchor="w")
+            out = {}
+
+            def ok():
+                d_ = _svc.clean_dot(dv.get())
+                if dot is not None and d_ and _svc.dot_date(d_) is None:
+                    messagebox.showerror(APP_NAME, "A DOT date code is 4 digits, week then year: 1422 = week 14 of "
+                                                   "2022.", parent=dlg)
+                    return
+                out["v"] = (v.get(), d_)
+                dlg.destroy()
+            btns = ttk.Frame(frm)
+            btns.pack(anchor="e", pady=(12, 0))
+            ttk.Button(btns, text="Cancel", command=dlg.destroy).pack(side="right")
+            ttk.Button(btns, text="Mark done", style="Accent.TButton", command=ok).pack(side="right", padx=(0, 6))
+            dlg.bind("<Return>", lambda _e: ok())
+            dlg.bind("<Escape>", lambda _e: dlg.destroy())
+            ent.focus_set()
+            dlg.grab_set()
+            dlg.wait_window()
+            return out.get("v")
+
+        def svc_export(parent):
+            """The service record — current status and the full history — as a printable page (HTML: open it and
+            print, or print to PDF) or a CSV of the history."""
+            today = datetime.now().date()
+            path = filedialog.asksaveasfilename(
+                parent=parent, title="Export the service record", defaultextension=".html",
+                initialfile=f"Service record {today:%Y-%m-%d}.html",
+                filetypes=[("Printable page (HTML)", "*.html"), ("Spreadsheet (CSV)", "*.csv")])
+            if not path:
+                return
+            u = svc["units"]
+            try:
+                if path.lower().endswith(".csv"):
+                    import csv as _csv
+                    with open(path, "w", newline="", encoding="utf-8-sig") as fh:
+                        w = _csv.writer(fh)
+                        w.writerow(["Date", f"Odometer ({u})", "Item", "Note"])
+                        for e in reversed(svc["history"]):
+                            w.writerow([e.when.isoformat(), "" if e.odo is None else e.odo, e.item, e.note])
+                else:
+                    import html as _h
+                    odo = svc_odo_value()
+                    rows = []
+                    for it in svc["items"]:
+                        d = _svc.due(it, odo, today, u)
+                        made = _svc.dot_date(it.dot)
+                        rows.append("<tr class='{}'><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>".format(
+                            d.state, _h.escape(it.name),
+                            _h.escape(" · ".join(x for x in (it.details, f"made {made:%b %Y} (DOT {it.dot})" if made else "") if x)),
+                            _h.escape(" · ".join(x for x in (f"{it.done_odo:,} {u}" if it.done_odo is not None else "",
+                                                             f"{it.done_date:%d %b %Y}" if it.done_date else "") if x) or "—"),
+                            _h.escape(" or ".join(x for x in (f"{it.every_odo:,} {u}" if it.every_odo else "",
+                                                              f"{it.every_months} months" if it.every_months else "") if x) or "—"),
+                            _h.escape(" or ".join(x for x in (f"{d.due_odo:,} {u}" if d.due_odo is not None else "",
+                                                              f"{d.due_date:%d %b %Y}" if d.due_date else "") if x) or "—"),
+                            _h.escape("OK" if d.state == "ok" else d.text[:1].upper() + d.text[1:])))
+                    hist = "".join("<tr><td>{}</td><td class='n'>{}</td><td>{}</td><td>{}</td></tr>".format(
+                        f"{e.when:%d %b %Y}", "" if e.odo is None else f"{e.odo:,}", _h.escape(e.item), _h.escape(e.note))
+                        for e in reversed(svc["history"]))
+                    page = f"""<!doctype html><html><head><meta charset="utf-8"><title>Service record</title>
+<style>
+body{{font:14px/1.45 -apple-system,Segoe UI,Helvetica,Arial,sans-serif;color:#1d2330;background:#fff;margin:32px auto;max-width:980px;padding:0 16px}}
+h1{{font-size:24px;margin:0 0 4px}} h2{{font-size:17px;margin:28px 0 8px}} .sub{{color:#5b6475;margin:0 0 8px}}
+table{{border-collapse:collapse;width:100%}} th,td{{text-align:left;padding:6px 8px;border-bottom:1px solid #e3e6ec;vertical-align:top}}
+th{{font-size:12px;text-transform:uppercase;letter-spacing:.04em;color:#5b6475}} td.n{{text-align:right;font-variant-numeric:tabular-nums}}
+tr.overdue td:last-child{{color:#b42318;font-weight:600}} tr.soon td:last-child{{color:#a15c00;font-weight:600}}
+@media print{{body{{margin:0}} h2{{break-after:avoid}} tr{{break-inside:avoid}}}}
+</style></head><body>
+<h1>Service record</h1>
+<p class="sub">Exported {today:%d %B %Y}{f" · odometer {int(round(odo)):,} {u}" if odo is not None else ""} · from GARW Genie</p>
+<h2>Service items</h2>
+<table><tr><th>Item</th><th>Details</th><th>Last done</th><th>Every</th><th>Next due</th><th>Status</th></tr>{''.join(rows) or '<tr><td colspan=6>No items.</td></tr>'}</table>
+<h2>History</h2>
+<table><tr><th>Date</th><th style="text-align:right">Odometer ({u})</th><th>Item</th><th>Note</th></tr>{hist or '<tr><td colspan=4>No services recorded yet.</td></tr>'}</table>
+</body></html>"""
+                    with open(path, "w", encoding="utf-8") as fh:
+                        fh.write(page)
+            except OSError as e:
+                messagebox.showerror(APP_NAME, f"Couldn't save the service record:\n{e}", parent=parent)
+                return
+            log(f"Service: record exported to {path}")
+            if path.lower().endswith(".html"):
+                try:
+                    import webbrowser
+                    webbrowser.open(Path(path).resolve().as_uri())
+                except Exception:                            # noqa: BLE001
+                    pass
+
+        def svc_history():
+            """Every service done, newest first — all items, or one."""
+            dlg = tk.Toplevel(root)
+            dlg.title("Service history")
+            dlg.configure(bg=P["bg"])
+            dlg.transient(root)
+            dlg.geometry(f"+{root.winfo_rootx() + 140}+{root.winfo_rooty() + 120}")
+            frm = ttk.Frame(dlg, padding=14)
+            frm.pack(fill="both", expand=True)
+            top = ttk.Frame(frm)
+            top.pack(fill="x")
+            ttk.Label(top, text="Show:").pack(side="left")
+            names = sorted({e.item for e in svc["history"]} | {it.name for it in svc["items"]}, key=str.lower)
+            sel = svc_selected()
+            show = tk.StringVar(value=svc["items"][sel].name if sel is not None else "All items")
+            cb = ttk.Combobox(top, textvariable=show, values=["All items"] + names, state="readonly", width=28)
+            cb.pack(side="left", padx=(6, 0))
+            count = ttk.Label(top, style="Muted.TLabel")
+            count.pack(side="right")
+            tv = ttk.Treeview(frm, columns=("date", "odo", "item", "note"), show="headings", height=14,
+                              selectmode="browse")
+            for c, t, w in (("date", "Date", 110), ("odo", f"Odometer ({svc['units']})", 120),
+                            ("item", "Item", 200), ("note", "Note", 360)):
+                tv.heading(c, text=t)
+                tv.column(c, width=w, anchor="w", stretch=(c == "note"))
+            tv.pack(fill="both", expand=True, pady=(8, 0))
+            shown: List = []
+
+            def fill(_e=None):
+                tv.delete(*tv.get_children())
+                shown[:] = [e for e in reversed(svc["history"]) if show.get() in ("All items", e.item)]
+                for k, e in enumerate(shown):
+                    tv.insert("", "end", iid=str(k), values=(f"{e.when:%d %b %Y}",
+                                                              "" if e.odo is None else f"{e.odo:,}", e.item, e.note))
+                count.configure(text=f"{len(shown)} service{'s' if len(shown) != 1 else ''}")
+
+            def add_past():
+                it = _svc.ServiceItem(name="" if show.get() == "All items" else show.get())
+                d2 = tk.Toplevel(dlg)
+                d2.title("Add a past service")
+                d2.configure(bg=P["bg"])
+                d2.transient(dlg)
+                f2 = ttk.Frame(d2, padding=14)
+                f2.pack(fill="both", expand=True)
+                vals = {k: tk.StringVar(value=v) for k, v in (("item", it.name), ("date", ""), ("odo", ""), ("note", ""))}
+                for r, (k, lab) in enumerate((("item", "Item"), ("date", "Date (YYYY-MM-DD)"),
+                                              ("odo", f"Odometer ({svc['units']}, optional)"), ("note", "Note (optional)"))):
+                    ttk.Label(f2, text=lab).grid(row=r, column=0, sticky="w", pady=3)
+                    if k == "item":
+                        ttk.Combobox(f2, textvariable=vals[k], values=names, width=30).grid(row=r, column=1, sticky="w",
+                                                                                          padx=(10, 0), pady=3)
+                    else:
+                        ttk.Entry(f2, textvariable=vals[k], width=40 if k == "note" else 16).grid(
+                            row=r, column=1, sticky="w", padx=(10, 0), pady=3)
+
+                def ok():
+                    name = _svc.clean_name(vals["item"].get())
+                    try:
+                        when = date_cls.fromisoformat(vals["date"].get().strip())
+                    except ValueError:
+                        messagebox.showerror(APP_NAME, "Give the date as YYYY-MM-DD, e.g. 2025-04-18.", parent=d2)
+                        return
+                    t = vals["odo"].get().strip().replace(",", "")
+                    if t and not re.fullmatch(r"\d+(\.\d+)?", t):
+                        messagebox.showerror(APP_NAME, f"'{t}' isn't a number.", parent=d2)
+                        return
+                    if not name:
+                        messagebox.showerror(APP_NAME, "Give the item.", parent=d2)
+                        return
+                    svc_record(_svc.HistoryEntry(when=when, odo=int(round(float(t))) if t else None, item=name,
+                                                 note=_svc.clean_note(vals["note"].get())))
+                    d2.destroy()
+                    fill()
+                    svc_fill(svc_selected())
+                b2 = ttk.Frame(f2)
+                b2.grid(row=4, column=0, columnspan=2, sticky="e", pady=(12, 0))
+                ttk.Button(b2, text="Cancel", command=d2.destroy).pack(side="right")
+                ttk.Button(b2, text="Add", style="Accent.TButton", command=ok).pack(side="right", padx=(0, 6))
+                d2.grab_set()
+
+            def remove():
+                s_ = tv.selection()
+                if not s_:
+                    return
+                e = shown[int(s_[0])]
+                if not messagebox.askyesno(APP_NAME, f"Remove this entry from the history?\n\n{e.when:%d %b %Y} · "
+                                           f"{e.item}" + (f" · {e.odo:,} {svc['units']}" if e.odo is not None else ""),
+                                           parent=dlg):
+                    return
+                svc["history"] = [x for x in svc["history"] if x != e]
+                svc["removed"].add(hist_key(e))
+                cfg["service_history_removed"] = sorted(svc["removed"])
+                save_config(cfg)
+                svc_save_history()
+                fill()
+                svc_fill(svc_selected())
+
+            bar = ttk.Frame(frm)
+            bar.pack(fill="x", pady=(8, 0))
+            ttk.Button(bar, text="Add a past service…", command=add_past).pack(side="left")
+            ttk.Button(bar, text="Remove entry", command=remove).pack(side="left", padx=(6, 0))
+            ttk.Button(bar, text="Export…", command=lambda: svc_export(dlg)).pack(side="left", padx=(18, 0))
+            ttk.Button(bar, text="Close", command=dlg.destroy).pack(side="right")
+            ttk.Label(frm, style="Muted.TLabel", wraplength=760, justify="left",
+                      text="Every 'Done today' is added here and never overwritten. It's kept on this computer and, "
+                           f"with Save to GARW, on the unit as {_svc.HISTORY_FILE} so it travels with the car (the IC7 "
+                           "doesn't read it).").pack(anchor="w", pady=(8, 0))
+            cb.bind("<<ComboboxSelected>>", fill)
+            fill()
 
         def svc_remove():
             i = svc_selected()
@@ -6145,7 +6449,9 @@ def run_gui(initial_zip: Optional[str] = None):
             if new == old:
                 return
             svc["items"] = _svc.convert_units(svc["items"], old, new)
+            svc["history"] = _svc.convert_history(svc["history"], old, new)
             svc["units"] = new
+            svc_save_history()
             odo = svc_odo_value()
             if odo is not None:
                 svc_odo.set(str(int(round(odo * (_svc.KM_PER_MI if new == "km" else 1 / _svc.KM_PER_MI)))))
@@ -6166,6 +6472,9 @@ def run_gui(initial_zip: Optional[str] = None):
                     raise RuntimeError(f"GARW device not reachable at {HOST}. Join Wi-Fi '{TARGET_SSID}' first.")
                 with IC7Device(log, confirm) as dev:
                     raw = dev.read_text_file(_svc.SERVICE_FILE)
+                    raw_hist = dev.read_text_file(_svc.HISTORY_FILE)
+                if raw_hist:
+                    ui(lambda: log(f"Service: {svc_merge_remote_history(raw_hist)} new history entr(ies) from the GARW."))
                 if raw is None:
                     log(f"Service: the GARW has no {_svc.SERVICE_FILE} yet — add items here and Save to GARW.")
                     return
@@ -6203,6 +6512,21 @@ def run_gui(initial_zip: Optional[str] = None):
                             log("Service: not saved — the GARW's list was kept.")
                             return
                     dev.write_text_file(_svc.SERVICE_FILE, text.encode("utf-8"), "service reminders")
+                    # the history: the unit's entries folded in (nothing on either side is lost), then saved there
+                    raw_hist = dev.read_text_file(_svc.HISTORY_FILE)
+                    box = {}
+                    ev = threading.Event()
+
+                    def merge_on_ui():
+                        try:
+                            svc_merge_remote_history(raw_hist)
+                            box["text"] = _svc.format_history(svc["units"], svc["history"])
+                        finally:
+                            ev.set()
+                    ui(merge_on_ui)
+                    ev.wait(10)
+                    if box.get("text") and (svc["history"] or raw_hist):
+                        dev.write_text_file(_svc.HISTORY_FILE, box["text"].encode("utf-8"), "service history")
 
                 def done():
                     svc["synced"] = svc_text_hash(text)
@@ -6217,6 +6541,7 @@ def run_gui(initial_zip: Optional[str] = None):
         svc_btn_done.configure(command=svc_done)
         svc_btn_edit.configure(command=svc_edit)
         svc_btn_del.configure(command=svc_remove)
+        svc_btn_hist.configure(command=svc_history)
         svc_btn_read.configure(command=svc_read)
         svc_btn_save.configure(command=svc_write)
         svc_tv.bind("<Double-1>", lambda _e: svc_edit())

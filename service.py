@@ -11,7 +11,7 @@ The list lives on the unit as /opt/IC7/service.txt, one item per line:
 
 Any column may be empty. GARW Genie edits it; the IC7 firmware reads it at ignition-on and shows items due by
 the odometer (done odo + every odo, warned warn odo ahead) in its warning overlay. The IC7 has no clock, so it
-ignores the date columns: those rules (oil once a year even under the mileage, brake fluid every 2 years, tyre
+ignores the date columns: those rules (oil once a year even under the mileage, brake fluid every 2 years, tire
 age) are checked in GARW Genie only, against the computer's date.
 """
 from __future__ import annotations
@@ -29,7 +29,8 @@ MAX_NAME = 32
 
 HEADER = ("# GARW service reminders - written by GARW Genie. The IC7 warns at ignition-on when an item is due by\n"
           "# its odometer; the date columns are for GARW Genie (the IC7 has no clock).\n"
-          "# item | done odo | done date | every odo | every months | warn odo | warn days   (any may be empty)\n")
+          "# item | done odo | done date | every odo | every months | warn odo | warn days | dot | details\n"
+          "# (any may be empty; the IC7 reads the first seven and ignores the rest)\n")
 
 
 @dataclass
@@ -41,6 +42,31 @@ class ServiceItem:
     every_months: Optional[int] = None    # calendar months between services
     warn_odo: Optional[int] = None        # warn this far before the due distance
     warn_days: Optional[int] = None       # warn this many days before the due date
+    dot: str = ""                         # tires: the DOT date code, WWYY (week and year made) — age counts from it
+    details: str = ""                     # free text: oil grade, tire brand / size / position…
+
+
+def is_tire(name: str) -> bool:
+    return bool(re.search(r"\bt(i|y)res?\b", name or "", re.I))
+
+
+def dot_date(code: str) -> Optional[date]:
+    """The Monday of the week a tire was made, from its DOT date code (the last 4 digits, WWYY: 1422 = week 14
+    of 2022), or None."""
+    m = re.fullmatch(r"(\d{2})(\d{2})", (code or "").strip()[-4:]) if code else None
+    if not m:
+        return None
+    week, year = int(m.group(1)), 2000 + int(m.group(2))
+    if not 1 <= week <= 53:
+        return None
+    try:
+        return date.fromisocalendar(year, week, 1)
+    except ValueError:
+        return None
+
+
+def clean_dot(code: str) -> str:
+    return re.sub(r"\D", "", code or "")[-4:]
 
 
 #: ready-made items: (name, every miles, every months, warn miles, warn days). Generic intervals — the car's own
@@ -55,8 +81,8 @@ PRESETS: List[Tuple[str, Optional[int], Optional[int], Optional[int], Optional[i
     ("Spark plugs", 30000, 48, 1000, 60),
     ("Air filter", 15000, 24, 500, 30),
     ("Cambelt / timing belt", 60000, 60, 2000, 90),
-    ("Tyre rotation", 5000, None, 500, None),
-    ("Tyres (fitted)", None, 72, None, 60),
+    ("Tire rotation", 5000, None, 500, None),
+    ("Tires (fitted)", None, 72, None, 60),
     ("Brake pads (check)", 10000, 12, 500, 30),
     ("Alignment check", 12000, 12, 500, 30),
 ]
@@ -111,12 +137,13 @@ def parse_service(text: str) -> Tuple[str, List[ServiceItem]]:
             if eq and k.strip().lower() == "units" and v.strip().lower() in ("mi", "km"):
                 units = v.strip().lower()
             continue
-        f = (line.split("|") + [""] * 7)[:7]
+        f = (line.split("|") + [""] * 9)[:9]
         name = clean_name(f[0])
         if not name:
             continue
         items.append(ServiceItem(name=name, done_odo=_int(f[1]), done_date=_date(f[2]), every_odo=_int(f[3]),
-                                 every_months=_int(f[4]), warn_odo=_int(f[5]), warn_days=_int(f[6])))
+                                 every_months=_int(f[4]), warn_odo=_int(f[5]), warn_days=_int(f[6]),
+                                 dot=clean_dot(f[7]), details=clean_note(f[8])))
     return units, items
 
 
@@ -128,7 +155,8 @@ def format_service(units: str, items: List[ServiceItem]) -> str:
     out = [HEADER, f"format={FORMAT}\n", f"units={'km' if units == 'km' else 'mi'}\n"]
     for it in items:
         out.append("|".join([clean_name(it.name), s(it.done_odo), s(it.done_date), s(it.every_odo),
-                             s(it.every_months), s(it.warn_odo), s(it.warn_days)]) + "\n")
+                             s(it.every_months), s(it.warn_odo), s(it.warn_days), clean_dot(it.dot),
+                             clean_note(it.details)]).rstrip("|") + "\n")
     return "".join(out)
 
 
@@ -167,8 +195,9 @@ def due(it: ServiceItem, odo: Optional[float], today: Optional[date], units: str
         d.due_odo = it.done_odo + it.every_odo
         if odo is not None:
             d.left_odo = int(round(d.due_odo - odo))
-    if it.done_date is not None and it.every_months:
-        d.due_date = add_months(it.done_date, it.every_months)
+    since = dot_date(it.dot) or it.done_date      # a tire's age counts from when it was made, if its DOT code is known
+    if since is not None and it.every_months:
+        d.due_date = add_months(since, it.every_months)
         if today is not None:
             d.left_days = (d.due_date - today).days
     if d.due_odo is None and d.due_date is None:
@@ -207,3 +236,68 @@ def due(it: ServiceItem, odo: Optional[float], today: Optional[date], units: str
         parts.append("due at " + " or ".join(when))
     d.text = parts[0]
     return d
+
+
+# ---------------------------------------------------------------- history
+#: Every service done, never overwritten: kept beside the list as /opt/IC7/service_history.txt (the IC7 doesn't
+#: read it; it's there so the record travels with the car), one line per service:
+#:     date | odometer | item | note
+HISTORY_FILE = "/opt/IC7/service_history.txt"
+HISTORY_HEADER = ("# GARW service history - written by GARW Genie (the IC7 doesn't read it).\n"
+                  "# date | odometer | item | note\n")
+
+
+@dataclass(frozen=True)
+class HistoryEntry:
+    when: date
+    odo: Optional[int]
+    item: str
+    note: str = ""
+
+
+def clean_note(note: str) -> str:
+    return re.sub(r"\s+", " ", (note or "").replace("|", "/")).strip()[:200]
+
+
+def parse_history(text: str) -> Tuple[str, List[HistoryEntry]]:
+    """(units, entries oldest first) from a history file's text."""
+    units, out = "mi", []
+    for raw in (text or "").replace("\r", "").split("\n"):
+        line = raw.strip().rstrip("\x1e").strip()
+        if not line or line.startswith("#"):
+            continue
+        if "|" not in line:
+            k, eq, v = line.partition("=")
+            if eq and k.strip().lower() == "units" and v.strip().lower() in ("mi", "km"):
+                units = v.strip().lower()
+            continue
+        f = (line.split("|", 3) + [""] * 4)[:4]
+        when, name = _date(f[0]), clean_name(f[2])
+        if when is None or not name:
+            continue
+        out.append(HistoryEntry(when=when, odo=_int(f[1]), item=name, note=clean_note(f[3])))
+    return units, sort_history(out)
+
+
+def sort_history(entries: List[HistoryEntry]) -> List[HistoryEntry]:
+    return sorted(entries, key=lambda e: (e.when, e.odo if e.odo is not None else -1, e.item.lower(), e.note))
+
+
+def format_history(units: str, entries: List[HistoryEntry]) -> str:
+    out = [HISTORY_HEADER, f"units={'km' if units == 'km' else 'mi'}\n"]
+    for e in sort_history(entries):
+        out.append("|".join([e.when.isoformat(), "" if e.odo is None else str(e.odo), clean_name(e.item),
+                             clean_note(e.note)]) + "\n")
+    return "".join(out)
+
+
+def merge_history(a: List[HistoryEntry], b: List[HistoryEntry]) -> List[HistoryEntry]:
+    """Both records together, each service once (nothing is ever dropped)."""
+    return sort_history(list(dict.fromkeys(list(a) + list(b))))
+
+
+def convert_history(entries: List[HistoryEntry], from_units: str, to_units: str) -> List[HistoryEntry]:
+    if from_units == to_units:
+        return list(entries)
+    k = KM_PER_MI if to_units == "km" else 1 / KM_PER_MI
+    return [replace(e, odo=None if e.odo is None else int(round(e.odo * k))) for e in entries]
