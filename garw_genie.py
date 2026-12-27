@@ -114,7 +114,7 @@ except Exception as _e:  # pragma: no cover — not just ImportError: a broken d
     PARAMIKO_ERROR = f"{type(_e).__name__}: {_e}"
 
 APP_NAME = "GARW Genie"
-APP_VERSION = "6.4.5"
+APP_VERSION = "6.4.6"
 
 TARGET_SSID = "GARW"
 WIFI_PASSWORD = "garwicxX"      # the unit's own hotspot; editable in the header
@@ -4725,6 +4725,13 @@ def apply_theme(root, tk, ttk, retro: bool = True) -> dict:
     s.map("TButton",
           background=[("disabled", P["panel"]), ("pressed", P["sel"]), ("active", P["hover"])],
           foreground=[("disabled", P["muted"])])
+    # Menubutton (e.g. Service → Add item): like a button, never the theme's white hover
+    s.configure("TMenubutton", background=P["field"], foreground=P["text"], borderwidth=0, relief="flat",
+                arrowcolor=P["text"], padding=(14, 7))
+    s.map("TMenubutton",
+          background=[("disabled", P["panel"]), ("pressed", P["sel"]), ("active", P["hover"])],
+          foreground=[("disabled", P["muted"]), ("active", P["text"]), ("pressed", P["text"])],
+          arrowcolor=[("disabled", P["muted"]), ("active", P["text"])])
     s.configure("Accent.TButton", background=P["accent"], foreground="#111318", font=(ui_font[0], ui_font[1]) + (() if retro_on else ("bold",)))
     s.map("Accent.TButton",
           background=[("disabled", P["line"]), ("pressed", P["accent"]), ("active", P["accent_hi"])],
@@ -5900,6 +5907,9 @@ def run_gui(initial_zip: Optional[str] = None):
     # warn by odometer when an item is due (see service.py). The IC7 has no clock, so the date rules (e.g. oil every 6
     # months whatever the mileage) are checked here in Genie only.
     SVC_LOCAL = CONFIG_DIR / "service.txt"
+    SVC_COLS = ("item", "details", "last_odo", "last_date", "every", "next", "status")
+    SVC_HEAD = {"item": "Item", "details": "Details", "last_odo": "Last done (odo)", "last_date": "Last done (date)",
+                "every": "Every", "next": "Next due", "status": "Status"}
     SVC_HIST_LOCAL = CONFIG_DIR / "service_history.txt"
     svc = {"units": "mi", "items": [], "synced": cfg.get("service_synced", ""), "history": [],
            # history entries removed here: kept out when the GARW's copy is merged back in
@@ -6034,11 +6044,11 @@ def run_gui(initial_zip: Optional[str] = None):
         ttk.Checkbutton(svc_row, text="Track use (Lotus special conditions: oil and brake checks sooner)",
                         variable=svc_track, command=lambda: svc_track_changed()).pack(side="right")
 
-        svc_tv = ttk.Treeview(tab_svc, columns=("item", "details", "last", "every", "next", "status"), show="headings",
+        svc_tv = ttk.Treeview(tab_svc, columns=SVC_COLS, show="headings",
                               height=12, selectmode="browse", style="State.Treeview")
-        for c, t, w, an in (("item", "Item", 180, "w"), ("details", "Details", 200, "w"), ("last", "Last done", 170, "w"),
-                            ("every", "Every", 160, "w"), ("next", "Next due", 190, "w"), ("status", "Status", 220, "w")):
-            svc_tv.heading(c, text=t)
+        for c, w, an in (("item", 170, "w"), ("details", 170, "w"), ("last_odo", 105, "e"), ("last_date", 110, "w"),
+                         ("every", 150, "w"), ("next", 180, "w"), ("status", 220, "w")):
+            svc_tv.heading(c, text=SVC_HEAD[c], command=lambda c=c: svc_sort_by(c))
             svc_tv.column(c, width=w, anchor=an, stretch=(c == "status"))
         svc_tv.pack(fill="both", expand=True)
         svc_tv.tag_configure("overdue", foreground=P["err"])
@@ -6109,6 +6119,24 @@ def run_gui(initial_zip: Optional[str] = None):
             except ValueError:
                 return None
 
+        svc_sort = {"col": (cfg.get("service_sort") or ["status", False])[0],
+                    "desc": bool((cfg.get("service_sort") or ["status", False])[1])}
+        if svc_sort["col"] not in SVC_COLS:
+            svc_sort.update(col="status", desc=False)
+
+        def svc_sort_by(col: str):
+            """Click a heading: sort by it; again: the other way round. Status = most urgent first."""
+            if svc_sort["col"] == col:
+                svc_sort["desc"] = not svc_sort["desc"]
+            else:
+                svc_sort.update(col=col, desc=False)
+            cfg["service_sort"] = [svc_sort["col"], svc_sort["desc"]]
+            try:
+                save_config(cfg)
+            except OSError:
+                pass
+            svc_fill(svc_selected())
+
         def svc_fill(select: Optional[int] = None):
             today = datetime.now().date()
             odo = svc_odo_value()
@@ -6125,15 +6153,36 @@ def run_gui(initial_zip: Optional[str] = None):
             svc_tv.delete(*svc_tv.get_children())
             rank = {"overdue": 0, "soon": 1, "ok": 2, "unknown": 3}
             counts = {"overdue": 0, "soon": 0}
-            # most urgent first: overdue, due soon, OK, then items without a rule; within each, the soonest first
             dues = [(i, it, _svc.due(it, odo, today, u)) for i, it in enumerate(svc["items"])]
-            dues.sort(key=lambda t: (rank[t[2].state],
-                                     t[2].left_days if t[2].left_days is not None else 10 ** 6,
-                                     t[2].left_odo if t[2].left_odo is not None else 10 ** 9,
-                                     t[1].name.lower()))
+
+            def urgency(t):
+                # most urgent first: overdue, due soon, OK, then items without a rule; within each, the soonest first
+                return (rank[t[2].state], t[2].left_days if t[2].left_days is not None else 10 ** 6,
+                        t[2].left_odo if t[2].left_odo is not None else 10 ** 9, t[1].name.lower())
+            col, desc = svc_sort["col"], svc_sort["desc"]
+            if col == "status":
+                dues.sort(key=urgency, reverse=desc)
+            else:
+                def key_of(t):
+                    i_, it_, d_ = t
+                    return {"item": it_.name.lower(),
+                            "details": it_.details.lower() or None,
+                            "last_odo": it_.done_odo,
+                            "last_date": it_.done_date,
+                            "every": (it_.every_odo or 10 ** 9, it_.every_months or 10 ** 6)
+                            if (it_.every_odo or it_.every_months) else None,
+                            "next": (d_.due_odo if d_.due_odo is not None else 10 ** 9,
+                                     d_.due_date or date_cls.max) if (d_.due_odo is not None or d_.due_date) else None,
+                            }[col]
+                have = [t for t in dues if key_of(t) is not None]
+                blank = [t for t in dues if key_of(t) is None]           # empty cells last, either way
+                have.sort(key=lambda t: (key_of(t), urgency(t)), reverse=desc)
+                dues = have + sorted(blank, key=urgency)
+            for c in SVC_COLS:
+                svc_tv.heading(c, text=SVC_HEAD[c] + ((" ▼" if desc else " ▲") if c == col else ""))
             for i, it, d in dues:
-                last = " · ".join(x for x in ((f"{it.done_odo:,} {u}" if it.done_odo is not None else ""),
-                                              (f"{it.done_date:%d %b %Y}" if it.done_date else "")) if x) or "—"
+                last_odo = f"{it.done_odo:,} {u}" if it.done_odo is not None else "—"
+                last_date = f"{it.done_date:%d %b %Y}" if it.done_date else "—"
                 every = " or ".join(x for x in ((f"{it.every_odo:,} {u}" if it.every_odo else ""),
                                                 (f"{it.every_months} months" if it.every_months else "")) if x) or "—"
                 if svc_track.get() and _svc.track_values(it.name, u) is not None:
@@ -6150,9 +6199,9 @@ def run_gui(initial_zip: Optional[str] = None):
                 if d.state in counts:
                     counts[d.state] += 1
                 made = _svc.dot_date(it.dot)
-                details = " · ".join(x for x in (it.details, (f"made {made:%b %Y} (DOT {it.dot})" if made else ""))
-                                     if x) or ""
-                svc_tv.insert("", "end", iid=str(i), values=(it.name, details, last, every, nxt, label),
+                details = " · ".join(x for x in (_svc.note_first_line(it.details),
+                                                 (f"made {made:%b %Y} (DOT {it.dot})" if made else "")) if x) or ""
+                svc_tv.insert("", "end", iid=str(i), values=(it.name, details, last_odo, last_date, every, nxt, label),
                               tags=(d.state,))
             if select is not None and str(select) in svc_tv.get_children():
                 svc_tv.selection_set(str(select))
@@ -6192,7 +6241,7 @@ def run_gui(initial_zip: Optional[str] = None):
             frm = ttk.Frame(dlg, padding=14)
             frm.pack(fill="both", expand=True)
             u = svc["units"]
-            fields = [("name", "Item", it.name),
+            fields = [("name", f"Item (up to {_svc.MAX_NAME} characters)", it.name),
                       ("done_odo", f"Last done at (odometer, {u})", "" if it.done_odo is None else str(it.done_odo)),
                       ("done_date", "Last done on (YYYY-MM-DD)", it.done_date.isoformat() if it.done_date else ""),
                       ("every_odo", f"Every ({u})", "" if it.every_odo is None else str(it.every_odo)),
@@ -6209,9 +6258,23 @@ def run_gui(initial_zip: Optional[str] = None):
                 v = tk.StringVar(value=val)
                 cell = ttk.Frame(frm)
                 cell.grid(row=r, column=1, sticky="w", padx=(10, 0), pady=3)
-                ew = ttk.Entry(cell, textvariable=v, width=30 if k in ("name", "details") else 14)
+                if k == "details":           # free text, any length, several lines
+                    details_box = note_box(cell, height=5, width=44)
+                    details_box.insert("1.0", val)
+                    details_box.pack(side="left")
+                    lw.grid_configure(sticky="nw", pady=(6, 3))
+                    continue
+                # the name is as wide as it may be long, so the whole of it always shows
+                ew = ttk.Entry(cell, textvariable=v, width=_svc.MAX_NAME + 6 if k == "name" else 14)
                 ew.pack(side="left")
                 vars_[k] = v
+                if k == "name":              # typed or pasted: never past the limit (the rest is cut, with a beep)
+                    def cap_name(*_a, v=v):
+                        t_ = v.get()
+                        if len(t_) > _svc.MAX_NAME:
+                            v.set(t_[:_svc.MAX_NAME])
+                            dlg.bell()
+                    v.trace_add("write", cap_name)
                 if k == "done_date":         # one click for "done today"; left empty, it's unknown (not assumed)
                     ttk.Button(cell, text="Today", width=7,
                                command=lambda v=v: v.set(datetime.now().date().isoformat())).pack(side="left",
@@ -6227,7 +6290,7 @@ def run_gui(initial_zip: Optional[str] = None):
                     ttk.Button(cell, text="Now", width=7, command=now_odo).pack(side="left", padx=(6, 0))
                 if k == "dot":
                     dot_widgets = [lw, cell]
-            hint = ttk.Label(frm, style="Muted.TLabel", wraplength=380, justify="left")
+            hint = ttk.Label(frm, style="Muted.TLabel", wraplength=560, justify="left")
             hint.grid(row=len(fields), column=0, columnspan=2, sticky="w", pady=(8, 0))
 
             def tire_fields(*_a):
@@ -6278,7 +6341,8 @@ def run_gui(initial_zip: Optional[str] = None):
                     messagebox.showerror(APP_NAME, f"'{vars_['dot'].get().strip()}' isn't a DOT date code — it's 4 "
                                                    "digits, week then year: 1422 = week 14 of 2022.", parent=dlg)
                     return
-                cand = _svc.ServiceItem(name=name, dot=dot, details=_svc.clean_note(vars_["details"].get()), **vals)
+                cand = _svc.ServiceItem(name=name, dot=dot, details=_svc.clean_details(details_box.get("1.0", "end")),
+                                        **vals)
                 gap = _svc.missing(cand, svc["units"])
                 if gap and (cand.done_odo is not None or cand.done_date is not None) and not messagebox.askyesno(
                         APP_NAME, f"To check every rule of '{name}', {gap}. Without it, that rule isn't checked. "
@@ -6290,7 +6354,7 @@ def run_gui(initial_zip: Optional[str] = None):
             btns.grid(row=len(fields) + 1, column=0, columnspan=2, sticky="e", pady=(12, 0))
             ttk.Button(btns, text="Cancel", command=dlg.destroy).pack(side="right")
             ttk.Button(btns, text="OK", style="Accent.TButton", command=ok).pack(side="right", padx=(0, 6))
-            dlg.bind("<Return>", lambda _e: ok())
+            dlg.bind("<Return>", lambda _e: None if isinstance(dlg.focus_get(), tk.Text) else ok())
             dlg.bind("<Escape>", lambda _e: dlg.destroy())
             dlg.grab_set()
             dlg.wait_window()
@@ -6685,7 +6749,7 @@ def run_gui(initial_zip: Optional[str] = None):
                         made = _svc.dot_date(it.dot)
                         rows.append("<tr class='{}'><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>".format(
                             d.state, _h.escape(it.name),
-                            _h.escape(" · ".join(x for x in (it.details, f"made {made:%b %Y} (DOT {it.dot})" if made else "") if x)),
+                            _h.escape(" · ".join(x for x in (it.details, f"made {made:%b %Y} (DOT {it.dot})" if made else "") if x)).replace("\n", "<br>"),
                             _h.escape(" · ".join(x for x in (f"{it.done_odo:,} {u}" if it.done_odo is not None else "",
                                                              f"{it.done_date:%d %b %Y}" if it.done_date else "") if x) or "—"),
                             _h.escape(" or ".join(x for x in (f"{it.every_odo:,} {u}" if it.every_odo else "",

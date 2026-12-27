@@ -146,7 +146,7 @@ def parse_service(text: str) -> Tuple[str, List[ServiceItem]]:
             continue
         items.append(ServiceItem(name=name, done_odo=_int(f[1]), done_date=_date(f[2]), every_odo=_int(f[3]),
                                  every_months=_int(f[4]), warn_odo=_int(f[5]), warn_days=_int(f[6]),
-                                 dot=clean_dot(f[7]), details=clean_line(f[8])))
+                                 dot=clean_dot(f[7]), details=clean_details(f[8])))
     return units, items
 
 
@@ -159,7 +159,7 @@ def format_service(units: str, items: List[ServiceItem]) -> str:
     for it in items:
         line = "|".join([clean_name(it.name), s(it.done_odo), s(it.done_date), s(it.every_odo),
                          s(it.every_months), s(it.warn_odo), s(it.warn_days), clean_dot(it.dot),
-                         clean_line(it.details)]).rstrip("|")
+                         clean_details(it.details).replace("\n", "\\n")]).rstrip("|")
         out.append((line if "|" in line else line + "|") + "\n")     # a name alone still reads back as an item
     return "".join(out)
 
@@ -283,6 +283,17 @@ def clean_line(text: str) -> str:
 
 
 NOTE_MAX = 2000
+
+
+def clean_details(text: str) -> str:
+    """An item's details: free text of any length, several lines allowed (kept as \\n in the file)."""
+    lines = [re.sub(r"[ \t]+", " ", ln.replace("|", "/")).strip()
+             for ln in (text or "").replace("\r", "").replace("\\n", "\n").split("\n")]
+    while lines and not lines[-1]:
+        lines.pop()
+    while lines and not lines[0]:
+        lines.pop(0)
+    return "\n".join(lines)
 
 
 def clean_note(note: str) -> str:
