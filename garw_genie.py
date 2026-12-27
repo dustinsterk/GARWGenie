@@ -114,7 +114,7 @@ except Exception as _e:  # pragma: no cover — not just ImportError: a broken d
     PARAMIKO_ERROR = f"{type(_e).__name__}: {_e}"
 
 APP_NAME = "GARW Genie"
-APP_VERSION = "6.4.2"
+APP_VERSION = "6.4.3"
 
 TARGET_SSID = "GARW"
 WIFI_PASSWORD = "garwicxX"      # the unit's own hotspot; editable in the header
@@ -6650,8 +6650,10 @@ tr.overdue td:last-child{{color:#b42318;font-weight:600}} tr.soon td:last-child{
             ttk.Button(bar, text="Export…", command=lambda: svc_export(dlg)).pack(side="left", padx=(18, 0))
             ttk.Button(bar, text="Close", command=dlg.destroy).pack(side="right")
             ttk.Label(frm, style="Muted.TLabel", wraplength=760, justify="left",
-                      text="Every 'Done today' is added here and never overwritten. It's kept on this computer and, "
-                           f"with Save to GARW, on the unit as {_svc.HISTORY_FILE} so it travels with the car (the IC7 "
+                      text="Every service of each item: each Done today, the last done of items you add or edit, and "
+                           "past services you add here. Remove entry deletes a mistake; removing an item's latest "
+                           "service also sets its last done back to the one before. Kept on this computer and, with "
+                           f"Save to GARW, on the unit as {_svc.HISTORY_FILE} so it travels with the car (the IC7 "
                            "doesn't read it).").pack(anchor="w", pady=(8, 0))
             cb.bind("<<ComboboxSelected>>", fill)
             fill()
