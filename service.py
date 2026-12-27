@@ -154,9 +154,10 @@ def format_service(units: str, items: List[ServiceItem]) -> str:
         return v.isoformat() if isinstance(v, date) else str(v)
     out = [HEADER, f"format={FORMAT}\n", f"units={'km' if units == 'km' else 'mi'}\n"]
     for it in items:
-        out.append("|".join([clean_name(it.name), s(it.done_odo), s(it.done_date), s(it.every_odo),
-                             s(it.every_months), s(it.warn_odo), s(it.warn_days), clean_dot(it.dot),
-                             clean_note(it.details)]).rstrip("|") + "\n")
+        line = "|".join([clean_name(it.name), s(it.done_odo), s(it.done_date), s(it.every_odo),
+                         s(it.every_months), s(it.warn_odo), s(it.warn_days), clean_dot(it.dot),
+                         clean_note(it.details)]).rstrip("|")
+        out.append((line if "|" in line else line + "|") + "\n")     # a name alone still reads back as an item
     return "".join(out)
 
 
@@ -187,6 +188,23 @@ class Due:
     text: str = ""                     # "overdue by 120 mi", "due in 21 days", "due at 50,200 mi or 1 Nov 2027"
 
 
+def missing(it: ServiceItem) -> str:
+    """What an item needs before its rules can be checked ('' when nothing): a months rule needs the date it was last
+    done, a distance rule the odometer reading."""
+    need = []
+    if it.every_months and it.done_date is None and dot_date(it.dot) is None:
+        need.append("the date")
+    if it.every_odo and it.done_odo is None:
+        need.append("the odometer reading")
+    if not need:
+        return "" if (it.every_odo or it.every_months) else "set how often it's due"
+    if len(need) == 2:
+        return "add the date and odometer reading it was last done"
+    return ("add the date it was last done" if need[0] == "the date" else
+            "add the odometer reading it was last done at") + \
+        (f" (every {it.every_months} months)" if need[0] == "the date" else f" (every {it.every_odo:,})")
+
+
 def due(it: ServiceItem, odo: Optional[float], today: Optional[date], units: str = "mi") -> Due:
     """When an item is next due and how it stands: overdue when either rule has run out, due soon when either is
     within its warning, else ok; unknown when no rule can be worked out (no interval, or never done)."""
@@ -201,7 +219,7 @@ def due(it: ServiceItem, odo: Optional[float], today: Optional[date], units: str
         if today is not None:
             d.left_days = (d.due_date - today).days
     if d.due_odo is None and d.due_date is None:
-        d.text = "set an interval and when it was last done" if (it.every_odo or it.every_months) else "no interval"
+        d.text = missing(it) or "no interval"
         return d
     over = [x for x in (d.left_odo, d.left_days) if x is not None and x <= 0]
     soon_odo = d.left_odo is not None and d.left_odo <= (it.warn_odo or 0)

@@ -114,7 +114,7 @@ except Exception as _e:  # pragma: no cover — not just ImportError: a broken d
     PARAMIKO_ERROR = f"{type(_e).__name__}: {_e}"
 
 APP_NAME = "GARW Genie"
-APP_VERSION = "6.4.1"
+APP_VERSION = "6.4.2"
 
 TARGET_SSID = "GARW"
 WIFI_PASSWORD = "garwicxX"      # the unit's own hotspot; editable in the header
@@ -5905,6 +5905,22 @@ def run_gui(initial_zip: Optional[str] = None):
     def hist_key(e) -> str:
         return f"{e.when.isoformat()}|{e.odo}|{e.item}|{e.note}"
 
+    def hist_removed(e) -> bool:
+        """Removed here on purpose — the same service (date, odometer, item), whatever its note."""
+        k = f"{e.when.isoformat()}|{e.odo}|{e.item}|"
+        return any(r.startswith(k) for r in svc["removed"])
+
+    def svc_forget_removed(e) -> None:
+        k = f"{e.when.isoformat()}|{e.odo}|{e.item}|"
+        svc["removed"] = {r for r in svc["removed"] if not r.startswith(k)}
+
+    def svc_save_removed() -> None:
+        cfg["service_history_removed"] = sorted(svc["removed"])
+        try:
+            save_config(cfg)
+        except OSError:
+            pass
+
     def svc_save_history():
         try:
             CONFIG_DIR.mkdir(parents=True, exist_ok=True)
@@ -5922,16 +5938,18 @@ def run_gui(initial_zip: Optional[str] = None):
     def svc_record(entry):
         """Add one service to the history (kept for good, here and — on Save to GARW — on the unit)."""
         svc["history"] = _svc.merge_history(svc["history"], [entry])
-        svc["removed"].discard(hist_key(entry))
+        if hist_removed(entry):
+            svc_forget_removed(entry)
+            svc_save_removed()
         svc_save_history()
 
     def svc_seed_history() -> int:
         """Each item's last service in the history too: lists made before the history existed (or read from a GARW)
         have last-done dates the history never saw. Not for an entry removed here on purpose. Returns how many."""
-        have = {(e.item, e.when) for e in svc["history"]}
+        have = {(e.item, e.when, e.odo) for e in svc["history"]}
         new = [_svc.HistoryEntry(when=it.done_date, odo=it.done_odo, item=it.name)
-               for it in svc["items"] if it.done_date is not None and (it.name, it.done_date) not in have]
-        new = [e for e in new if hist_key(e) not in svc["removed"]]
+               for it in svc["items"] if it.done_date is not None and (it.name, it.done_date, it.done_odo) not in have]
+        new = [e for e in new if not hist_removed(e)]
         if new:
             svc["history"] = _svc.merge_history(svc["history"], new)
             svc_save_history()
@@ -5951,7 +5969,7 @@ def run_gui(initial_zip: Optional[str] = None):
         if not raw:
             return 0
         u, entries = _svc.parse_history(raw.decode("utf-8", "replace"))
-        entries = [e for e in _svc.convert_history(entries, u, svc["units"]) if hist_key(e) not in svc["removed"]]
+        entries = [e for e in _svc.convert_history(entries, u, svc["units"]) if not hist_removed(e)]
         before = len(svc["history"])
         svc["history"] = _svc.merge_history(svc["history"], entries)
         svc_save_history()
@@ -6075,6 +6093,9 @@ def run_gui(initial_zip: Optional[str] = None):
                 by_odo = d.left_odo is not None and d.left_odo <= (it.warn_odo or 0)
                 if d.state in ("overdue", "soon") and not by_odo:
                     label += "  (by date — Genie only)"
+                gap = _svc.missing(it)
+                if d.state != "unknown" and gap:
+                    label += f"  · {gap} to check that too"      # one rule works, the other is missing its start
                 if d.state in counts:
                     counts[d.state] += 1
                 made = _svc.dot_date(it.dot)
@@ -6183,13 +6204,21 @@ def run_gui(initial_zip: Optional[str] = None):
                 except ValueError:
                     messagebox.showerror(APP_NAME, f"'{t}' isn't a date — use YYYY-MM-DD, e.g. 2026-11-01.", parent=dlg)
                     return
+                if vals["done_date"] and vals["done_date"] > datetime.now().date():
+                    messagebox.showerror(APP_NAME, "The last-done date is in the future.", parent=dlg)
+                    return
                 dot = _svc.clean_dot(vars_["dot"].get()) if _svc.is_tire(name) else ""
                 if dot and _svc.dot_date(dot) is None:
                     messagebox.showerror(APP_NAME, f"'{vars_['dot'].get().strip()}' isn't a DOT date code — it's 4 "
                                                    "digits, week then year: 1422 = week 14 of 2022.", parent=dlg)
                     return
-                out["item"] = _svc.ServiceItem(name=name, dot=dot, details=_svc.clean_note(vars_["details"].get()),
-                                               **vals)
+                cand = _svc.ServiceItem(name=name, dot=dot, details=_svc.clean_note(vars_["details"].get()), **vals)
+                gap = _svc.missing(cand)
+                if gap and (cand.done_odo is not None or cand.done_date is not None) and not messagebox.askyesno(
+                        APP_NAME, f"To check every rule of '{name}', {gap}. Without it, that rule isn't checked. "
+                                  "Save anyway?", parent=dlg):
+                    return
+                out["item"] = cand
                 dlg.destroy()
             btns = ttk.Frame(frm)
             btns.grid(row=len(fields) + 1, column=0, columnspan=2, sticky="e", pady=(12, 0))
@@ -6238,6 +6267,7 @@ def run_gui(initial_zip: Optional[str] = None):
             if new:
                 svc["items"][i] = new
                 past = [e for e in svc["history"] if e.item == old.name]
+                moved = False
                 if new.name != old.name and past and messagebox.askyesno(
                         APP_NAME, f"Move its {len(past)} history entr{'y' if len(past) == 1 else 'ies'} from "
                                   f"'{old.name}' to '{new.name}' too?", parent=root):
@@ -6245,10 +6275,36 @@ def run_gui(initial_zip: Optional[str] = None):
                     svc["history"] = _svc.sort_history([_dc.replace(e, item=new.name) if e.item == old.name else e
                                                         for e in svc["history"]])
                     svc["removed"].update(hist_key(e) for e in past)   # (so the GARW's copy doesn't bring them back)
-                    cfg["service_history_removed"] = sorted(svc["removed"])
-                    save_config(cfg)
+                    svc_save_removed()
                     svc_save_history()
+                    moved = True
+                if (new.done_date, new.done_odo) != (old.done_date, old.done_odo) and new.done_date is not None:
+                    svc_edit_history(old, new, moved or new.name == old.name)
                 svc_changed(i)
+
+        def svc_edit_history(old, new, same_history: bool):
+            """The last done changed in Edit: a fix to the old entry (that entry is corrected, keeping its note), or a
+            newer service (added, the old one kept)."""
+            import dataclasses as _dc
+            u = svc["units"]
+
+            def fmt(d_, o_):
+                return " · ".join(x for x in ((f"{o_:,} {u}" if o_ is not None else ""),
+                                              (f"{d_:%d %b %Y}" if d_ else "")) if x)
+            hit = [e for e in svc["history"] if same_history and e.item == new.name and e.when == old.done_date
+                   and e.odo == old.done_odo]
+            entry = _svc.HistoryEntry(when=new.done_date, odo=new.done_odo, item=new.name)
+            if hit and messagebox.askyesno(
+                    APP_NAME, f"Was the last done of '{new.name}' wrong ({fmt(old.done_date, old.done_odo)})?\n\n"
+                              f"Yes: correct that history entry to {fmt(new.done_date, new.done_odo)}.\n"
+                              "No: keep it, and add this as a newer service.", parent=root):
+                e = hit[-1]
+                svc["history"] = [x for x in svc["history"] if x != e]
+                svc["removed"].add(hist_key(e))
+                svc_save_removed()
+                svc_record(_dc.replace(entry, note=e.note))
+            else:
+                svc_record(entry)
 
         def svc_last_odo() -> Optional[int]:
             """The highest odometer reading Genie has on record (items' last done and the history)."""
@@ -6303,8 +6359,7 @@ def run_gui(initial_zip: Optional[str] = None):
                                               f"({it.done_date:%d %b %Y}), so its next due date stays as it is.",
                                     parent=root)
             else:
-                svc["items"][i] = _dc.replace(it, done_odo=done_odo if done_odo is not None else it.done_odo,
-                                              done_date=when, dot=dot if ask_dot else it.dot)
+                svc["items"][i] = _dc.replace(it, done_odo=done_odo, done_date=when, dot=dot if ask_dot else it.dot)
             if ask_dot and dot and dot != it.dot:
                 note = (note + " · " if note else "") + f"DOT {dot}"
             svc_record(_svc.HistoryEntry(when=when, odo=done_odo, item=it.name, note=_svc.clean_note(note)))
@@ -6479,6 +6534,8 @@ tr.overdue td:last-child{{color:#b42318;font-weight:600}} tr.soon td:last-child{
             shown: List = []
 
             def fill(_e=None):
+                names[:] = sorted({e.item for e in svc["history"]} | {it.name for it in svc["items"]}, key=str.lower)
+                cb.configure(values=["All items"] + names)
                 tv.delete(*tv.get_children())
                 shown[:] = [e for e in reversed(svc["history"]) if show.get() in ("All items", e.item)]
                 for k, e in enumerate(shown):
@@ -6522,10 +6579,24 @@ tr.overdue td:last-child{{color:#b42318;font-weight:600}} tr.soon td:last-child{
                     if not name:
                         messagebox.showerror(APP_NAME, "Give the item.", parent=d2)
                         return
+                    if when > datetime.now().date():
+                        messagebox.showerror(APP_NAME, "That date is in the future.", parent=d2)
+                        return
                     if t and not svc_odo_suspect(float(t), d2, when):
                         return
-                    svc_record(_svc.HistoryEntry(when=when, odo=int(round(float(t))) if t else None, item=name,
+                    o_ = int(round(float(t))) if t else None
+                    svc_record(_svc.HistoryEntry(when=when, odo=o_, item=name,
                                                  note=_svc.clean_note(vals["note"].get())))
+                    for k, it in enumerate(svc["items"]):
+                        if it.name.casefold() == name.casefold() and (it.done_date is None or when > it.done_date):
+                            if it.every_odo and o_ is None:
+                                break        # it goes by distance: without a reading it can't be its last done
+                            import dataclasses as _dc
+                            svc["items"][k] = _dc.replace(it, done_date=when, done_odo=o_)
+                            svc_save_local()
+                            log(f"Service: '{it.name}' last done is now {when:%d %b %Y}"
+                                + (f" · {o_:,} {svc['units']}" if o_ is not None else "") + " (the newest in its history).")
+                            break
                     d2.destroy()
                     fill()
                     svc_fill(svc_selected())
@@ -6555,8 +6626,7 @@ tr.overdue td:last-child{{color:#b42318;font-weight:600}} tr.soon td:last-child{
                     return
                 svc["history"] = [x for x in svc["history"] if x != e]
                 svc["removed"].add(hist_key(e))
-                cfg["service_history_removed"] = sorted(svc["removed"])
-                save_config(cfg)
+                svc_save_removed()
                 svc_save_history()
                 # undo: if that entry was the item's last service, its last-done goes back to the one before it
                 import dataclasses as _dc
@@ -6601,6 +6671,18 @@ tr.overdue td:last-child{{color:#b42318;font-weight:600}} tr.soon td:last-child{
                 return
             svc["items"] = _svc.convert_units(svc["items"], old, new)
             svc["history"] = _svc.convert_history(svc["history"], old, new)
+            k = _svc.KM_PER_MI if new == "km" else 1 / _svc.KM_PER_MI
+            conv = set()
+            for r in svc["removed"]:                 # the removed entries' odometer readings, in the new unit too
+                f = r.split("|", 3)
+                if len(f) == 4 and f[1] not in ("", "None"):
+                    try:
+                        f[1] = str(int(round(int(f[1]) * k)))
+                    except ValueError:
+                        pass
+                conv.add("|".join(f))
+            svc["removed"] = conv
+            svc_save_removed()
             svc["units"] = new
             svc_save_history()
             odo = svc_odo_value()
@@ -6635,7 +6717,15 @@ tr.overdue td:last-child{{color:#b42318;font-weight:600}} tr.soon td:last-child{
                     if svc["items"] and svc_text_hash(text) != svc_text_hash(svc_text()) and not messagebox.askyesno(
                             APP_NAME, "Replace the list here with the one on the GARW?", parent=root):
                         return
+                    old_units = svc["units"]
                     svc["units"], svc["items"] = _svc.parse_service(text)
+                    if svc["units"] != old_units:
+                        svc["history"] = _svc.convert_history(svc["history"], old_units, svc["units"])
+                        svc_save_history()
+                        o = svc_odo_value()
+                        if o is not None:
+                            svc_odo.set(str(int(round(o * (_svc.KM_PER_MI if svc["units"] == "km"
+                                                             else 1 / _svc.KM_PER_MI)))))
                     svc_seed_history()
                     svc_merge_duplicates()
                     svc_units.set(svc["units"])
