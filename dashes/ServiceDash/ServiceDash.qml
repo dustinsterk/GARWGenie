@@ -25,7 +25,8 @@
 **  unit falls back to a serif otherwise); FileIO reads one line per open, so
 **  every line is opened, read and closed; inputs are polled because some
 **  backends don't signal inputsdata changes; no Canvas — plain Rectangles and
-**  Text only. Plain QtQuick 2.7 + FileIO (Qt 5.12 safe: var, no let / arrows).
+**  Text only. Sets DISABLE_WARNING_OVERLAY so the firmware's telltale bar
+**  doesn't cover the list. Plain QtQuick 2.7 + FileIO (Qt 5.12 safe: var, no let / arrows).
 *****************************************************************************/
 import QtQuick 2.7
 import FileIO 1.0
@@ -187,7 +188,12 @@ Item {
         return s === "over" ? cRed : s === "soon" ? cAmber : s === "ok" ? cGreen : s === "date" ? cBlue : cMuted;
     }
 
-    Component.onCompleted: load()
+    Component.onCompleted: {
+        // Tell the host firmware that warnings are handled locally, so it does NOT draw its warning-light
+        // (telltale) bar over this screen. Hardware-only flag (absent in the desktop sim), so the write is guarded.
+        if (root.d) { try { root.d.DISABLE_WARNING_OVERLAY = "YES_WARNINGS_HANDLED_LOCALLY"; } catch (e) {} }
+        load();
+    }
     Timer { interval: 30000; running: true; repeat: true; onTriggered: root.load() }
 
     // ---- D-pad: scroll ---------------------------------------------------------
