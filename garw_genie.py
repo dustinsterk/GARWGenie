@@ -114,7 +114,7 @@ except Exception as _e:  # pragma: no cover — not just ImportError: a broken d
     PARAMIKO_ERROR = f"{type(_e).__name__}: {_e}"
 
 APP_NAME = "GARW Genie"
-APP_VERSION = "6.4.8"
+APP_VERSION = "6.4.9"
 
 TARGET_SSID = "GARW"
 WIFI_PASSWORD = "garwicxX"      # the unit's own hotspot; editable in the header
@@ -4610,7 +4610,7 @@ class VehicleFile:
 
     def set_row(self, section_name: str, columns: list) -> None:
         widths = {"channels": (5, 16, 9, 10, 12, 9), "inputs": (5, 16, 9, 5)}.get(section_name, (6, 18, 8, 10, 10, 10, 10, 10))
-        text = "  " + "".join(f"{value:<{width}}" for value, width in zip(columns, widths)) + columns[-1]
+        text = "  " + "".join(f"{value:<{width - 1}} " for value, width in zip(columns, widths)) + columns[-1]   # always a space, also after a long value
         for index, section, stripped in self._sections():
             if section == section_name and stripped and stripped.split()[0] == columns[0]:
                 self.lines[index] = text
@@ -4618,19 +4618,66 @@ class VehicleFile:
         raise ValueError(f"line {columns[0]} not found in [{section_name}]")
 
 
+WEB_PORTS = [WEB_UPDATE_PORT, 8080]     # the IC7's web server: port 80, or 8080 when 80 isn't available
+
+
 def vehicle_request(host: str, method: str, path: str, body: bytes = b"", timeout: float = 15):
-    """HTTP to the IC7's web server. Returns (status, bytes); status 0 = no answer."""
-    try:
-        conn = http.client.HTTPConnection(host, WEB_UPDATE_PORT, timeout=timeout)
+    """HTTP to the IC7's web server. Returns (status, bytes); status 0 = no answer. Tries the port that answered
+    last first; another port only when the connection is refused (so an unreachable unit costs one timeout)."""
+    for port in list(WEB_PORTS):
         try:
-            headers = {"Content-Type": "text/plain; charset=utf-8"} if method == "POST" else {}
-            conn.request(method, path, body=body if method == "POST" else None, headers=headers)
-            resp = conn.getresponse()
-            return resp.status, resp.read()
-        finally:
-            conn.close()
-    except (OSError, http.client.HTTPException):
-        return 0, b""
+            conn = http.client.HTTPConnection(host, port, timeout=timeout)
+            try:
+                headers = {"Content-Type": "text/plain; charset=utf-8"} if method == "POST" else {}
+                conn.request(method, path, body=body if method == "POST" else None, headers=headers)
+                resp = conn.getresponse()
+                if WEB_PORTS[0] != port:                 # remember it for next time
+                    WEB_PORTS.remove(port)
+                    WEB_PORTS.insert(0, port)
+                return resp.status, resp.read()
+            finally:
+                conn.close()
+        except ConnectionRefusedError:
+            continue
+        except (OSError, http.client.HTTPException):
+            return 0, b""
+    return 0, b""
+
+
+def parse_settings_odometer(data: bytes) -> Optional[Tuple[float, Optional[str]]]:
+    """(odometer in km, the units the dash shows: 'km' | 'mi' | None) from a GET /settings answer (IC7 6.13+:
+    info.odometer_km — always km, to 0.1 km; the 'odometer_units' setting: 0 = km, 1 = miles). None when there's no
+    reading, or it's 0 (just after start-up: not ready yet)."""
+    try:
+        reply = json.loads((data or b"").decode("utf-8", errors="replace"))
+        km = float((reply.get("info") or {}).get("odometer_km"))
+    except (ValueError, TypeError, AttributeError):
+        return None
+    if not km > 0:
+        return None
+    dash_units = None
+    for entry in reply.get("settings") or []:
+        if isinstance(entry, dict) and entry.get("id") == "odometer_units":
+            try:
+                dash_units = "mi" if int(float(entry.get("value"))) == 1 else "km"
+            except (TypeError, ValueError):
+                pass
+    return km, dash_units
+
+
+def unit_odometer(host: str, timeout: float = 4, tries: int = 3) -> Optional[Tuple[float, Optional[str]]]:
+    """The odometer from the unit (IC7 6.13+: GET /settings), as (km, dash units) — or None. A 0 reading right
+    after start-up means not ready: ask again, a second apart, up to `tries` times."""
+    for attempt in range(max(1, tries)):
+        status, data = vehicle_request(host, "GET", "/settings", timeout=timeout)
+        if status != 200:
+            return None                                  # no answer, or firmware without /settings
+        got = parse_settings_odometer(data)
+        if got is not None:
+            return got
+        if attempt + 1 < tries:
+            time.sleep(1.0)
+    return None
 
 
 def vehicle_json(host: str, method: str, path: str, body: bytes = b"", timeout: float = 15) -> dict:
@@ -5747,6 +5794,9 @@ def run_gui(initial_zip: Optional[str] = None):
                 ui(fill_sys_tree, info)
                 ui(set_status, f"● GARW live  ·  {HOST}  ·  firmware " + (f"v{version:g}" if version else "v5+"), "ok")
                 log("All tabs refreshed from the unit.")
+                odo = unit_odometer(HOST)                        # IC7 6.13+: GET /settings → info.odometer_km
+                if odo is not None and "unit_odo" in svc_hooks:
+                    ui(lambda: svc_hooks["unit_odo"](odo))
                 ui(lambda: svc_hooks.get("on_connect", lambda: svc_offer_dash("connected"))())
             except AuthFailed as e:
                 mon["auth_failed"] = True
@@ -6397,14 +6447,22 @@ def run_gui(initial_zip: Optional[str] = None):
                     ttk.Button(cell, text="Today", width=7,
                                command=lambda v=v: v.set(datetime.now().date().isoformat())).pack(side="left",
                                                                                                   padx=(6, 0))
-                elif k == "done_odo":        # the reading in 'Odometer now'
+                elif k == "done_odo":        # the GARW's odometer when connected, else 'Odometer now'
                     def now_odo(v=v):
-                        o_ = svc_odo_value()
-                        if o_ is None:
-                            messagebox.showinfo(APP_NAME, "Enter the odometer reading next to 'Odometer now' first.",
-                                                parent=dlg)
+                        def fallback(reading=None):
+                            if reading is not None:
+                                v.set(str(reading))
+                                return
+                            o_ = svc_odo_value()
+                            if o_ is None:
+                                messagebox.showinfo(APP_NAME, "Enter the odometer reading next to 'Odometer now' "
+                                                              "first (or connect to the GARW).", parent=dlg)
+                            else:
+                                v.set(str(int(round(o_))))
+                        if mon.get("unit"):
+                            svc_fetch_unit_odo(lambda r: dlg.winfo_exists() and fallback(r))
                         else:
-                            v.set(str(int(round(o_))))
+                            fallback()
                     ttk.Button(cell, text="Now", width=7, command=now_odo).pack(side="left", padx=(6, 0))
                 if k == "dot":
                     dot_widgets = [lw, cell]
@@ -6743,7 +6801,24 @@ def run_gui(initial_zip: Optional[str] = None):
             ttk.Label(frm, text="Done on (YYYY-MM-DD)").grid(row=1, column=0, sticky="w", pady=(10, 3))
             ttk.Entry(frm, textvariable=dv_date, width=14).grid(row=1, column=1, sticky="w", padx=(10, 0), pady=(10, 3))
             ttk.Label(frm, text=f"At (odometer, {u})").grid(row=2, column=0, sticky="w", pady=3)
-            ttk.Entry(frm, textvariable=dv_odo, width=14).grid(row=2, column=1, sticky="w", padx=(10, 0), pady=3)
+            odo_cell = ttk.Frame(frm)
+            odo_cell.grid(row=2, column=1, sticky="w", padx=(10, 0), pady=3)
+            ttk.Entry(odo_cell, textvariable=dv_odo, width=14).pack(side="left")
+            odo_src = ttk.Label(odo_cell, style="Muted.TLabel")
+            odo_src.pack(side="left", padx=(8, 0))
+            if mon.get("unit"):                  # the live reading, unless it's been typed over meanwhile
+                odo_src.configure(text="reading the GARW…")
+                shown = dv_odo.get()
+
+                def got(reading):
+                    try:
+                        if reading is not None and dv_odo.get() == shown:
+                            dv_odo.set(str(reading))
+                        odo_src.configure(text="from the GARW" if reading is not None and dv_odo.get() == str(reading)
+                                          else "")
+                    except tk.TclError:          # the dialog was closed first
+                        pass
+                svc_fetch_unit_odo(got)
             row = 3
             also_vars = {}
             if checklist:
@@ -7259,6 +7334,12 @@ tr.overdue td:last-child{{color:#b42318;font-weight:600}} tr.soon td:last-child{
                 with IC7Device(log, confirm) as dev:
                     raw = dev.read_text_file(_svc.SERVICE_FILE)
                     raw_hist = dev.read_text_file(_svc.HISTORY_FILE)
+                odo = unit_odometer(HOST)
+                if odo is not None:
+                    ui(lambda: svc_apply_unit_odo(odo))
+                else:
+                    log("Service: the GARW didn't give its odometer (it needs IC7 6.13 or later, and gives 0 for a "
+                        "moment after start-up) — type it in, or read again.")
                 if raw_hist:
                     ui(lambda: log(f"Service: {svc_merge_remote_history(raw_hist)} new history entr(ies) from the GARW."))
                 ui(lambda: (svc_set_hist_synced(raw_hist), svc_fill(svc_selected())))
@@ -7337,6 +7418,34 @@ tr.overdue td:last-child{{color:#b42318;font-weight:600}} tr.soon td:last-child{
                     svc_offer_dash("saved")
                 ui(done)
             start(worker)
+
+        def svc_apply_unit_odo(res) -> Optional[int]:
+            """The unit's odometer ((km, dash units) from unit_odometer) into 'Odometer now', in the list's units.
+            Returns the whole-number reading, or None."""
+            if not res:
+                return None
+            km, dash_units = res
+            v = km if svc["units"] == "km" else km / _svc.KM_PER_MI
+            reading = int(round(v))
+            if dash_units and dash_units != svc["units"] and not svc.get("units_hinted"):
+                svc["units_hinted"] = True       # once: the list's distances should be in what the dash shows
+                log(f"Service: the dash shows {'miles' if dash_units == 'mi' else 'km'} but the service list is in "
+                    f"{svc['units']} — switch it next to 'Odometer now' if you want them to match.")
+            if svc_odo.get().strip().replace(",", "") != str(reading):
+                svc_odo.set(str(reading))
+                log(f"Service: odometer from the GARW — {reading:,} {svc['units']}.")
+            return reading
+        svc_hooks["unit_odo"] = svc_apply_unit_odo
+
+        def svc_fetch_unit_odo(then=None) -> None:
+            """When the GARW is connected: read its odometer in the background, put it in 'Odometer now', then
+            then(reading) on the UI thread (reading None when the unit didn't give one)."""
+            if not mon.get("unit"):
+                return
+            def worker():
+                res = unit_odometer(HOST, timeout=3)
+                ui(lambda: (lambda r: then(r) if then else None)(svc_apply_unit_odo(res)))
+            threading.Thread(target=worker, daemon=True).start()
 
         def svc_on_connect():
             """The GARW just connected: if the list or history here has changes the unit doesn't have, ask to save
@@ -12560,8 +12669,8 @@ tr.overdue td:last-child{{color:#b42318;font-weight:600}} tr.soon td:last-child{
         section, line = veh["section"], veh["line"]
         text = veh["fields"][name][0].get().strip()
         if section == "sensors" and name == "name":
-            if not re.fullmatch(r"[A-Za-z0-9_\-]{1,24}", text):
-                veh_form_note.configure(text="A curve name is one word: letters, digits, _ or - (up to 24) — not kept yet.")
+            if not re.fullmatch(r"[A-Za-z0-9_\-]{1,17}", text):
+                veh_form_note.configure(text="A curve name is one word: letters, digits, _ or - (up to 17) — not kept yet.")
                 return
         elif name in ("scale", "offset") or (section == "sensors" and name != "type"):
             try:
