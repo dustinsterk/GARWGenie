@@ -114,7 +114,7 @@ except Exception as _e:  # pragma: no cover — not just ImportError: a broken d
     PARAMIKO_ERROR = f"{type(_e).__name__}: {_e}"
 
 APP_NAME = "GARW Genie"
-APP_VERSION = "6.4.7"
+APP_VERSION = "6.4.8"
 
 TARGET_SSID = "GARW"
 WIFI_PASSWORD = "garwicxX"      # the unit's own hotspot; editable in the header
@@ -5747,7 +5747,7 @@ def run_gui(initial_zip: Optional[str] = None):
                 ui(fill_sys_tree, info)
                 ui(set_status, f"● GARW live  ·  {HOST}  ·  firmware " + (f"v{version:g}" if version else "v5+"), "ok")
                 log("All tabs refreshed from the unit.")
-                ui(lambda: svc_offer_dash("connected"))
+                ui(lambda: svc_hooks.get("on_connect", lambda: svc_offer_dash("connected"))())
             except AuthFailed as e:
                 mon["auth_failed"] = True
                 log(f"ERROR: {e}")
@@ -5932,6 +5932,7 @@ def run_gui(initial_zip: Optional[str] = None):
                 "every": "Every", "next": "Next due", "status": "Status"}
     SVC_HIST_LOCAL = CONFIG_DIR / "service_history.txt"
     svc = {"units": "mi", "items": [], "synced": cfg.get("service_synced", ""), "history": [],
+           "hist_synced": cfg.get("service_hist_synced", ""),     # the history as the unit last had it
            # history entries removed here: kept out when the GARW's copy is merged back in
            "removed": set(cfg.get("service_history_removed", []))}
 
@@ -5998,6 +5999,7 @@ def run_gui(initial_zip: Optional[str] = None):
                 "latest service; the older ones are in its history. Use Done today to record a new one.")
 
     SERVICE_DASH = "ServiceDash"
+    svc_hooks = {}                    # filled by the Service tab (absent when service.py isn't there)
 
     def svc_offer_dash(why: str = "connected") -> None:
         """With service items in the list and the GARW connected, offer once per launch to install the bundled
@@ -6100,6 +6102,29 @@ def run_gui(initial_zip: Optional[str] = None):
         import hashlib
         return hashlib.sha1("\n".join(ln for ln in t.replace("\r", "").split("\n")
                                       if ln.strip() and not ln.startswith("#")).encode("utf-8")).hexdigest()
+
+    def svc_hist_hash(entries=None) -> str:
+        """Fingerprint of a history (this one by default), written the way it's saved."""
+        return svc_text_hash(_svc.format_history(svc["units"], svc["history"] if entries is None else entries))
+
+    def svc_set_hist_synced(raw: Optional[bytes]) -> None:
+        """Remember the history as the unit has it (`raw`: its service_history.txt, None = it has none)."""
+        entries = []
+        if raw:
+            u, entries = _svc.parse_history(raw.decode("utf-8", "replace"))
+            entries = _svc.convert_history(entries, u, svc["units"])
+        svc["hist_synced"] = svc_hist_hash(entries)
+        cfg["service_hist_synced"] = svc["hist_synced"]
+        try:
+            save_config(cfg)
+        except OSError:
+            pass
+
+    def svc_unsaved() -> tuple:
+        """(the list has changes the unit doesn't, the history has) — since the last Save or Read."""
+        list_changed = svc_text_hash(svc_text()) != svc["synced"] and bool(svc["items"] or svc["synced"])
+        hist_changed = svc_hist_hash() != svc["hist_synced"] and bool(svc["history"] or svc["hist_synced"])
+        return list_changed, hist_changed
 
     if _svc is not None:
         svc_load_local()
@@ -6311,9 +6336,10 @@ def run_gui(initial_zip: Optional[str] = None):
             if bits and not svc.get("nudged"):
                 svc["nudged"] = True               # once, at start-up: the overdue items without opening the tab
                 log(f"Service: {', '.join(bits)} — see the Service tab.")
-            changed = svc_text_hash(svc_text()) != svc["synced"]
+            list_changed, hist_changed = svc_unsaved()
             svc_note.configure(text=(", ".join(bits) + ("   ·   " if bits else "") if bits else "")
-                               + ("not saved to the GARW yet" if changed and svc["items"] else
+                               + ("not saved to the GARW yet" if list_changed else
+                                  "history not saved to the GARW yet" if hist_changed else
                                   "saved to the GARW" if svc["items"] else "add the items you look after"))
 
         def svc_changed(select: Optional[int] = None):
@@ -7235,6 +7261,7 @@ tr.overdue td:last-child{{color:#b42318;font-weight:600}} tr.soon td:last-child{
                     raw_hist = dev.read_text_file(_svc.HISTORY_FILE)
                 if raw_hist:
                     ui(lambda: log(f"Service: {svc_merge_remote_history(raw_hist)} new history entr(ies) from the GARW."))
+                ui(lambda: (svc_set_hist_synced(raw_hist), svc_fill(svc_selected())))
                 if raw is None:
                     log(f"Service: the GARW has no {_svc.SERVICE_FILE} yet — add items here and Save to GARW.")
                     return
@@ -7258,6 +7285,7 @@ tr.overdue td:last-child{{color:#b42318;font-weight:600}} tr.soon td:last-child{
                     svc_units.set(svc["units"])
                     svc["synced"] = svc_text_hash(svc_text())
                     cfg["service_synced"] = svc["synced"]
+                    svc_set_hist_synced(raw_hist)        # (again: the list may have switched mi / km)
                     save_config(cfg)
                     svc_changed()
                     log(f"Service: read {len(svc['items'])} item(s) from the GARW.")
@@ -7301,11 +7329,41 @@ tr.overdue td:last-child{{color:#b42318;font-weight:600}} tr.soon td:last-child{
                 def done():
                     svc["synced"] = svc_text_hash(text)
                     cfg["service_synced"] = svc["synced"]
+                    if box.get("text"):
+                        svc["hist_synced"] = svc_text_hash(box["text"])
+                        cfg["service_hist_synced"] = svc["hist_synced"]
                     save_config(cfg)
                     svc_fill(svc_selected())
                     svc_offer_dash("saved")
                 ui(done)
             start(worker)
+
+        def svc_on_connect():
+            """The GARW just connected: if the list or history here has changes the unit doesn't have, ask to save
+            them (once per change — a 'No' isn't asked again until something changes); then the ServiceDash offer."""
+            if state["busy"]:                    # after the unit has been read
+                root.after(800, svc_on_connect)
+                return
+            list_changed, hist_changed = svc_unsaved()
+            h = svc_text_hash(svc_text()) + svc_hist_hash()      # what's here now, list and history
+            if not (list_changed or hist_changed) or svc.get("declined_save") == h:
+                svc_offer_dash("connected")
+                return
+            n = len(svc["items"])
+            what = ("Your service list" + (" and history have" if hist_changed else " has") if list_changed
+                    else "Your service history has")
+            if messagebox.askyesno(
+                    APP_NAME, what + " changes the GARW doesn't have"
+                              + ((f" ({n} item{'s' if n != 1 else ''})." if n else " (all items removed).")
+                                 if list_changed else " (a note, checklist or entry edited, added or removed).")
+                              + "\n\nSave to the GARW now? The IC7's reminders and ServiceDash use the list on the "
+                                "unit, and the history travels with the car.", parent=root):
+                svc_write()                      # (asks first if the unit's list was changed elsewhere)
+            else:
+                svc["declined_save"] = h
+                log("Service: not saved — the GARW keeps its older copy until Save to GARW.")
+                svc_offer_dash("connected")
+        svc_hooks["on_connect"] = svc_on_connect
 
         svc_units_cb.bind("<<ComboboxSelected>>", svc_units_changed)
         svc_odo.trace_add("write", svc_odo_changed)
