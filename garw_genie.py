@@ -114,7 +114,7 @@ except Exception as _e:  # pragma: no cover — not just ImportError: a broken d
     PARAMIKO_ERROR = f"{type(_e).__name__}: {_e}"
 
 APP_NAME = "GARW Genie"
-APP_VERSION = "6.4.9"
+APP_VERSION = "6.5.0"
 
 TARGET_SSID = "GARW"
 WIFI_PASSWORD = "garwicxX"      # the unit's own hotspot; editable in the header
@@ -6057,7 +6057,13 @@ def run_gui(initial_zip: Optional[str] = None):
         if (not svc["items"] or cfg.get("service_dash_offer") == "never" or svc.get("dash_offered")
                 or not mon.get("unit")):
             return
-        if SERVICE_DASH in installed or bundled_dash_dir(SERVICE_DASH) is None:
+        if SERVICE_DASH in installed:
+            return
+        if bundled_dash_dir(SERVICE_DASH) is None:
+            if not svc.get("dash_missing_logged"):
+                svc["dash_missing_logged"] = True
+                log("Service: ServiceDash isn't included in this copy of GARW Genie, so it can't be offered — "
+                    "update GARW Genie, or install ServiceDash.zip with Device Dashes → Install from .zip/.enc….")
             return
         if state["busy"]:                        # after whatever is running now (e.g. reading the unit)
             root.after(800, lambda: svc_offer_dash(why))
@@ -6212,7 +6218,7 @@ def run_gui(initial_zip: Optional[str] = None):
                         variable=svc_track, command=lambda: svc_track_changed()).pack(side="right")
 
         svc_tv = ttk.Treeview(tab_svc, columns=SVC_COLS, show="headings",
-                              height=12, selectmode="browse", style="State.Treeview")
+                              height=5, selectmode="browse", style="State.Treeview")
         for c, w, an in (("item", 170, "w"), ("details", 170, "w"), ("last_odo", 105, "e"), ("last_date", 110, "w"),
                          ("every", 150, "w"), ("next", 180, "w"), ("status", 220, "w")):
             svc_tv.heading(c, text=SVC_HEAD[c], command=lambda c=c: svc_sort_by(c))
@@ -6223,7 +6229,8 @@ def run_gui(initial_zip: Optional[str] = None):
         svc_tv.tag_configure("ok", foreground=P["ok"])
         svc_tv.tag_configure("unknown", foreground=P["muted"])
         svc_bar = ttk.Frame(tab_svc)
-        svc_bar.pack(fill="x", pady=(8, 0))
+        # packed at the bottom ahead of the list, so on a short or scaled screen the list shrinks, not the buttons
+        svc_bar.pack(side="bottom", fill="x", pady=(8, 0), before=svc_tv)
         svc_btn_add = ttk.Menubutton(svc_bar, text="Add item")
         svc_btn_add.pack(side="left")
         svc_btn_done = ttk.Button(svc_bar, text="Done today", style="Accent.TButton")
@@ -13880,6 +13887,12 @@ def self_check(report: Optional[str] = None) -> int:
     if paramiko is None:
         ok = False
         print(f"MISSING paramiko at startup: {PARAMIKO_ERROR}")
+    sd = bundled_dash_dir("ServiceDash")                # shipped inside the app (--add-data dashes)
+    if sd is None:
+        ok = False
+        print("MISSING bundled dash ServiceDash (dashes/ServiceDash) — add --add-data for 'dashes' to the build")
+    else:
+        print(f"ok      bundled dash ServiceDash ({sd})")
     if _LA_ERROR:
         print(f"note    Lap Analysis tab: {_LA_ERROR}")
     try:

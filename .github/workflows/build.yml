@@ -5,9 +5,10 @@ name: Build GARW Genie
 # Release with both files attached.
 
 on:
-  workflow_dispatch:
   push:
+    branches: [main]
     tags: ["v*"]
+  workflow_dispatch:
 
 jobs:
   windows:
@@ -19,7 +20,12 @@ jobs:
           python-version: "3.12"
       - run: pip install -r requirements.txt pyinstaller
       - run: >
-          pyinstaller --noconfirm --clean --name "GARW Genie" --windowed --onefile --add-data "assets;assets" --add-data "default_repos.txt;." --icon assets/garw_genie.ico garw_genie.py
+          pyinstaller --noconfirm --clean --name "GARW Genie" --windowed --onefile --add-data "assets;assets" --add-data "default_repos.txt;." --add-data "TrackList.txt;." --add-data "dashes;dashes" --hidden-import certifi --hidden-import PIL._tkinter_finder --collect-all imageio_ffmpeg --collect-all bleak --collect-all paramiko --collect-all cryptography --collect-all bcrypt --collect-all nacl --collect-submodules lapanalysis --collect-submodules pyqtgraph --hidden-import PySide6.QtMultimedia --hidden-import PySide6.QtMultimediaWidgets --hidden-import PySide6.QtOpenGLWidgets --hidden-import pyqtgraph.opengl --hidden-import OpenGL.platform.win32 --exclude-module PySide6.QtWebEngineCore --exclude-module PySide6.QtWebEngineWidgets --exclude-module PySide6.QtQuick --exclude-module PySide6.QtQml --exclude-module PySide6.Qt3DCore --exclude-module PySide6.QtCharts --exclude-module PySide6.QtDataVisualization --exclude-module PySide6.QtBluetooth --exclude-module PySide6.QtNfc --exclude-module PySide6.QtSerialPort --exclude-module PySide6.QtPositioning --exclude-module PySide6.QtWebSockets --exclude-module PySide6.QtDesigner --exclude-module PySide6.QtHelp --exclude-module PySide6.QtTest --exclude-module PySide6.QtSql --exclude-module matplotlib --exclude-module scipy --exclude-module pandas --exclude-module IPython --icon assets/garw_genie.ico garw_genie.py
+      - run: |
+          Start-Process -FilePath "dist/GARW Genie.exe" -ArgumentList "--self-check","selfcheck.txt" -Wait
+          Get-Content selfcheck.txt
+          if (-not (Select-String -Path selfcheck.txt -Pattern "SELF-CHECK OK" -Quiet)) { exit 1 }
+        shell: pwsh
       - run: copy default_repos.txt dist\
       - uses: actions/upload-artifact@v4
         with:
