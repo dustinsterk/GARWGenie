@@ -4786,6 +4786,7 @@ def apply_theme(root, tk, ttk, retro: bool = True) -> dict:
     s.map("TButton",
           background=[("disabled", P["panel"]), ("pressed", P["sel"]), ("active", P["hover"])],
           foreground=[("disabled", P["muted"])])
+    s.configure("Icon.TButton", padding=(4, 7))   # a one-character button (e.g. Service → ⓘ)
     # Menubutton (e.g. Service → Add item): like a button, never the theme's white hover
     s.configure("TMenubutton", background=P["field"], foreground=P["text"], borderwidth=0, relief="flat",
                 arrowcolor=P["text"], padding=(14, 7))
@@ -6103,6 +6104,31 @@ def run_gui(initial_zip: Optional[str] = None):
         elif out["v"] == "install":
             svc_install_dash()
 
+    def svc_install_dash_manual() -> None:
+        """The Service tab's button: install (or reinstall) the bundled ServiceDash whenever the user wants."""
+        if state["busy"]:
+            messagebox.showinfo(APP_NAME, "Wait for the current job to finish, then try again.", parent=root)
+            return
+        if not mon.get("unit"):
+            messagebox.showinfo(APP_NAME, f"Connect to the GARW first (join Wi-Fi '{TARGET_SSID}'), then install "
+                                          "ServiceDash.", parent=root)
+            return
+        if bundled_dash_dir(SERVICE_DASH) is None:
+            messagebox.showerror(APP_NAME, "ServiceDash isn't included in this copy of GARW Genie. Update GARW Genie, "
+                                           "or install ServiceDash.zip with Device Dashes → Install from .zip/.enc….",
+                                 parent=root)
+            return
+        if SERVICE_DASH in installed:
+            if not messagebox.askyesno(APP_NAME, "ServiceDash is already on the GARW. Reinstall it with the copy in "
+                                                 "this GARW Genie?", parent=root):
+                return
+        elif not messagebox.askyesno(APP_NAME, f"Install ServiceDash on the GARW ({LIBRARY_DIR}/{SERVICE_DASH})? "
+                                               "It lists your service items on the unit, most urgent first.",
+                                     parent=root):
+            return
+        svc["dash_offered"] = True                # (no need to offer it again this session)
+        svc_install_dash()
+
     def svc_install_dash() -> None:
         """Install the bundled ServiceDash the same way as a dash zip, then say how to turn it on."""
         src = bundled_dash_dir(SERVICE_DASH)
@@ -6187,50 +6213,76 @@ def run_gui(initial_zip: Optional[str] = None):
         svc_load_history()
         svc_seed_history()
         svc_merge_duplicates()
+        # one row: the odometer, today and what's unsaved on the left; Read / Install ServiceDash / Save on the
+        # right (packed first, so on a narrow window the text gives way, not the buttons)
         svc_top = ttk.Frame(tab_svc)
-        svc_top.pack(fill="x")
-        ttk.Label(svc_top, text="Service reminders").pack(side="left")
+        svc_top.pack(fill="x", pady=(0, 6))
         svc_btn_save = ttk.Button(svc_top, text="Save to GARW", style="Accent.TButton")
         svc_btn_save.pack(side="right")
+        svc_btn_dash = ttk.Button(svc_top, text="Install ServiceDash", command=lambda: svc_install_dash_manual())
+        svc_btn_dash.pack(side="right", padx=(0, 6))
         svc_btn_read = ttk.Button(svc_top, text="Read from GARW")
         svc_btn_read.pack(side="right", padx=(0, 6))
-        ttk.Label(tab_svc, style="Muted.TLabel", wraplength=1100, justify="left",
-                  text="When each service item was last done and how often it's due. Saved to the GARW as "
-                       f"{_svc.SERVICE_FILE}, for the IC7 to warn at ignition-on when an item is due by its odometer "
-                       "(needs IC7 firmware that reads it). The IC7 has no clock, so the 'every N months' rules — oil "
-                       "every 6 months even under the mileage, brake fluid, tire age — are checked here only. The "
-                       "ready-made items follow the Lotus Elise service schedule (7,500 miles or 6 months) — change any to "
-                       "suit your car and how it's driven (Lotus: 4,000 miles for oil and brakes with track use)."
-                  ).pack(anchor="w", pady=(4, 8))
-        svc_row = ttk.Frame(tab_svc)
-        svc_row.pack(fill="x", pady=(0, 8))
-        ttk.Label(svc_row, text="Odometer now:").pack(side="left")
+        ttk.Label(svc_top, text="Odometer now:").pack(side="left")
         svc_odo = tk.StringVar(value=str(cfg.get("service_odo", "")))
-        svc_odo_entry = ttk.Entry(svc_row, textvariable=svc_odo, width=10)
+        svc_odo_entry = ttk.Entry(svc_top, textvariable=svc_odo, width=10)
         svc_odo_entry.pack(side="left", padx=(4, 4))
         svc_units = tk.StringVar(value=svc["units"])
-        svc_units_cb = ttk.Combobox(svc_row, textvariable=svc_units, values=("mi", "km"), state="readonly", width=4)
+        svc_units_cb = ttk.Combobox(svc_top, textvariable=svc_units, values=("mi", "km"), state="readonly", width=4)
         svc_units_cb.pack(side="left")
-        svc_today_lbl = ttk.Label(svc_row, style="Muted.TLabel")
-        svc_today_lbl.pack(side="left", padx=(18, 0))
+        svc_info_btn = ttk.Button(svc_top, text="ⓘ", width=2, style="Icon.TButton", command=lambda: svc_toggle_intro())
+        svc_info_btn.pack(side="left", padx=(6, 0))
+        svc_today_lbl = ttk.Label(svc_top, style="Muted.TLabel")
+        svc_today_lbl.pack(side="left", padx=(8, 0))
+        svc_note = ttk.Label(svc_top, style="Muted.TLabel")
+        svc_note.pack(side="left")
         svc_track = tk.BooleanVar(value=bool(cfg.get("service_track")))
-        ttk.Checkbutton(svc_row, text="Track use (Lotus special conditions: oil and brake checks sooner)",
-                        variable=svc_track, command=lambda: svc_track_changed()).pack(side="right")
+        # what the tab is for: shown the first time, then folded away behind ⓘ
+        svc_intro = ttk.Label(tab_svc, style="Muted.TLabel", wraplength=1100, justify="left",
+                              text="When each item was last done and when it's next due. Save to GARW puts the list "
+                                   "on the unit, where the IC7 warns by odometer; date rules are checked here, since "
+                                   "the IC7 has no clock. The ready-made items follow the Lotus schedule — adjust any "
+                                   "to suit your car.")
+        # wrap to the window's width, so none of it is cut off on a narrow screen
+        svc_intro.bind("<Configure>", lambda e: svc_intro.configure(wraplength=max(300, e.width - 8)))
 
-        svc_tv = ttk.Treeview(tab_svc, columns=SVC_COLS, show="headings",
+        def svc_toggle_intro(show: Optional[bool] = None):
+            show = (not svc_intro.winfo_ismapped()) if show is None else show
+            if show:
+                svc_intro.pack(anchor="w", fill="x", pady=(0, 8), after=svc_top)
+            else:
+                svc_intro.pack_forget()
+        if not cfg.get("service_intro_seen"):
+            svc_toggle_intro(True)
+            cfg["service_intro_seen"] = True
+            try:
+                save_config(cfg)
+            except OSError:
+                pass
+
+        svc_box = ttk.Frame(tab_svc)            # the list with its scroll bars (rows down, columns across)
+        svc_box.columnconfigure(0, weight=1)
+        svc_box.rowconfigure(0, weight=1)
+        svc_tv = ttk.Treeview(svc_box, columns=SVC_COLS, show="headings",
                               height=5, selectmode="browse", style="State.Treeview")
         for c, w, an in (("item", 170, "w"), ("details", 170, "w"), ("last_odo", 105, "e"), ("last_date", 110, "w"),
                          ("every", 150, "w"), ("next", 180, "w"), ("status", 220, "w")):
             svc_tv.heading(c, text=SVC_HEAD[c], command=lambda c=c: svc_sort_by(c))
             svc_tv.column(c, width=w, anchor=an, stretch=(c == "status"))
-        svc_tv.pack(fill="both", expand=True)
+        svc_ys = ttk.Scrollbar(svc_box, orient="vertical", command=svc_tv.yview)
+        svc_xs = ttk.Scrollbar(svc_box, orient="horizontal", command=svc_tv.xview)
+        svc_tv.configure(yscrollcommand=svc_ys.set, xscrollcommand=svc_xs.set)
+        svc_tv.grid(row=0, column=0, sticky="nsew")
+        svc_ys.grid(row=0, column=1, sticky="ns")
+        svc_xs.grid(row=1, column=0, sticky="ew")
+        svc_box.pack(fill="both", expand=True)
         svc_tv.tag_configure("overdue", foreground=P["err"])
         svc_tv.tag_configure("soon", foreground=P["warn"])
         svc_tv.tag_configure("ok", foreground=P["ok"])
         svc_tv.tag_configure("unknown", foreground=P["muted"])
         svc_bar = ttk.Frame(tab_svc)
         # packed at the bottom ahead of the list, so on a short or scaled screen the list shrinks, not the buttons
-        svc_bar.pack(side="bottom", fill="x", pady=(8, 0), before=svc_tv)
+        svc_bar.pack(side="bottom", fill="x", pady=(8, 0), before=svc_box)
         svc_btn_add = ttk.Menubutton(svc_bar, text="Add item")
         svc_btn_add.pack(side="left")
         svc_btn_done = ttk.Button(svc_bar, text="Done today", style="Accent.TButton")
@@ -6241,8 +6293,8 @@ def run_gui(initial_zip: Optional[str] = None):
         svc_btn_del.pack(side="left", padx=(6, 0))
         svc_btn_hist = ttk.Button(svc_bar, text="History…")
         svc_btn_hist.pack(side="left", padx=(18, 0))
-        svc_note = ttk.Label(svc_bar, style="Muted.TLabel")
-        svc_note.pack(side="right")
+        svc_track_cb = ttk.Checkbutton(svc_bar, variable=svc_track, command=lambda: svc_track_changed())
+        svc_track_cb.pack(side="right")
 
         def svc_apply_track(it):
             """A new item, with its track interval when track-use mode is on."""
@@ -6319,11 +6371,13 @@ def run_gui(initial_zip: Optional[str] = None):
             odd = ""
             if odo is not None and last_odo is not None:
                 if odo < last_odo:
-                    odd = f"   ·   ⚠ lower than the last reading on record ({last_odo:,} {u})"
+                    odd = f"⚠ lower than the last on record ({last_odo:,} {u})"
                 elif odo > last_odo + (20000 if u == "mi" else 32000):
-                    odd = f"   ·   ⚠ {int(round(odo - last_odo)):,} {u} above the last reading on record — a typo?"
-            svc_today_lbl.configure(text=f"Today: {today:%d %b %Y}" + (odd if odo is not None else
-                                                                        "   ·   enter the odometer to check distances"))
+                    odd = f"⚠ {int(round(odo - last_odo)):,} {u} above the last on record — a typo?"
+            # (no date here: the computer's clock is on screen anyway — only what needs the user's eye)
+            svc_today_lbl.configure(text=odd if odo is not None else "enter the odometer")
+            svc_track_cb.configure(text="Track use (oil & brakes every " + ("4,000 mi" if u == "mi" else "6,400 km")
+                                        + ")")
             svc_tv.delete(*svc_tv.get_children())
             rank = {"overdue": 0, "soon": 1, "ok": 2, "unknown": 3}
             counts = {"overdue": 0, "soon": 0}
@@ -6394,10 +6448,10 @@ def run_gui(initial_zip: Optional[str] = None):
                 svc["nudged"] = True               # once, at start-up: the overdue items without opening the tab
                 log(f"Service: {', '.join(bits)} — see the Service tab.")
             list_changed, hist_changed = svc_unsaved()
-            svc_note.configure(text=(", ".join(bits) + ("   ·   " if bits else "") if bits else "")
-                               + ("not saved to the GARW yet" if list_changed else
-                                  "history not saved to the GARW yet" if hist_changed else
-                                  "saved to the GARW" if svc["items"] else "add the items you look after"))
+            # whether it's saved first: on a narrow window the end of this line is what gets cut
+            svc_note.configure(text=("  ·  " if svc_today_lbl.cget("text") else "") + "  ·  ".join(x for x in ((
+                "not saved" if list_changed else "history not saved" if hist_changed
+                else "saved" if svc["items"] else "add the items you look after"), ", ".join(bits)) if x))
 
         def svc_changed(select: Optional[int] = None):
             svc_save_local()
