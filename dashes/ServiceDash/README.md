@@ -2,7 +2,7 @@ This is a custom dash design for the GARW IC7.  Learn more about how to install 
 
 ServiceDash shows your car's service reminders on the IC7: every item in the service list GARW Genie saves to the unit, most urgent first. Items due by distance are worked out live from the odometer and show overdue (red), due soon (amber) or OK (green), with a bar for how much of the interval is used. Items due by date (oil every 6 months, brake & clutch fluid, coolant, tire age) show the month they're due; the IC7 has no clock, so GARW Genie's Service tab checks those against today's date.
 
-Keep the list in GARW Genie → Service → Save to GARW (it writes /opt/IC7/service.txt). The dash reads it when it loads and every 30 seconds, so a save shows up without a restart. Up / Down on the D-pad scroll the list when it's longer than the screen. Miles or kilometres follow the units set in GARW Genie. Please leave feedback for additional features. Enjoy!
+Keep the list in GARW Genie → Service → Save to GARW (it writes /opt/IC7/service.txt). The dash reads it when it loads and every 30 seconds, so a save shows up without a restart. Up / Down on the D-pad scroll the list when it's longer than the screen. With the car stopped (speed 0), the indicator stalk scrolls too, one row per flash: right signal up, left signal down — handy in the garage. It never scrolls while moving, and hazards don't scroll. The turn arrows show in the bottom corners, in sync with the bulbs, since this screen hides the IC7's own warning-light bar. Miles or kilometres follow the units set in GARW Genie. Please leave feedback for additional features. Enjoy!
 
 ## Banner mode: service reminders in another dash
 

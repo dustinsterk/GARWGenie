@@ -14,9 +14,15 @@
 **  the month they're due, one-off jobs newest first, items not set up.
 **
 **     Up / Down           scroll the list (when it's longer than the screen)
+**     Right / left signal scroll up / down — only when the car is stopped
+**                         (speed 0), one row per flash: in the garage, the
+**                         indicator stalk scrolls without touching the D-pad.
+**                         Hazards (both flashing) don't scroll. The turn
+**                         arrows show in the footer corners, in sync with the
+**                         bulbs (the same input handling as GTDash).
 **
-**  D-pad read from rpmtest.inputsdata (udp_packetdata fallback), polled:
-**     up 0x20  down 0x2000
+**  Read from rpmtest.inputsdata (udp_packetdata fallback), polled:
+**     D-pad up 0x20  down 0x2000 · indicators left 0x40  right 0x80
 **
 **  Keep the list in GARW Genie → Service tab → Save to GARW. The dash reads
 **  the file at load and again every 30 s, so a save shows up without a restart.
@@ -38,6 +44,7 @@ Item {
     // ---- data interface (real rpmtest field names) --------------------------
     property var  d: (typeof rpmtest !== 'undefined') ? rpmtest : null
     property real odometerKm: d ? (d.odometer0data / 10) : 0     // km
+    property real speed: d ? d.speeddata : 0                     // km/h
     property int  inputs: d ? d.inputsdata : 0
     property string path: "/opt/IC7/service.txt"                 // written by GARW Genie
 
@@ -196,20 +203,49 @@ Item {
     }
     Timer { interval: 30000; running: true; repeat: true; onTriggered: root.load() }
 
-    // ---- D-pad: scroll ---------------------------------------------------------
+    // ---- inputs: D-pad and indicators (the same sync as GTDash) ----------------------------------------
+    // evalEdges() runs as soon as the unit signals a change in inputsdata / udp_packetdata, and every 30 ms as
+    // well (some backends update inputsdata without a change signal). It's edge-triggered, so the two paths
+    // never double-act.
+    //   D-pad up / down: scroll a row.
+    //   Indicators: the turn bits follow the car's flasher relay (the bulb itself). The arrows below mirror
+    //   them directly — no blink timer here, so they light and darken with the bulb — and, with the car
+    //   stopped (a safety lock: never while moving), each flash scrolls a row: right up, left down.
+    //   Hazards (both sides lit) never scroll.
     property bool pUp: false
     property bool pDown: false
+    property bool pLeftSig: false
+    property bool pRightSig: false
+    property bool tLeftActive: false
+    property bool tRightActive: false
+    property bool stopped: Math.abs(root.speed) < 0.5
     function udp() { return (root.d && root.d.udp_packetdata !== undefined) ? root.d.udp_packetdata : 0; }
     function dUp()   { return ((root.inputs & 0x20) !== 0)   || ((udp() & 0x01) !== 0); }
     function dDown() { return ((root.inputs & 0x2000) !== 0) || ((udp() & 0x02) !== 0); }
-    Timer {
-        interval: 50; running: true; repeat: true
-        onTriggered: {
-            var u = root.dUp(), dn = root.dDown();
-            if (u && !root.pUp)   list.scrollBy(-1);
-            if (dn && !root.pDown) list.scrollBy(1);
-            root.pUp = u; root.pDown = dn;
+    function evalEdges() {
+        var u = dUp(), dn = dDown();
+        if (u && !pUp)   list.scrollBy(-1);
+        if (dn && !pDown) list.scrollBy(1);
+        pUp = u; pDown = dn;
+        var l = (root.inputs & 0x40) !== 0, r = (root.inputs & 0x80) !== 0;
+        if (root.stopped && !(l && r)) {           // hazards: both lit → no scroll
+            if (r && !pRightSig) list.scrollBy(-1);
+            if (l && !pLeftSig)  list.scrollBy(1);
         }
+        pLeftSig = l; pRightSig = r;
+        // mirror the flasher/bulb state (poll-driven; works without change signals)
+        root.tLeftActive = l;
+        root.tRightActive = r;
+    }
+    Connections {
+        target: root.d
+        ignoreUnknownSignals: true
+        function onInputsdataChanged()     { root.evalEdges(); }
+        function onUdp_packetdataChanged() { root.evalEdges(); }
+    }
+    Timer {
+        interval: 30; running: true; repeat: true
+        onTriggered: root.evalEdges()
     }
 
     // ---- screen ----------------------------------------------------------------
@@ -247,14 +283,20 @@ Item {
     // the list
     ListView {
         id: list
+        objectName: "list"
         x: 24; y: 82; width: parent.width - 48; height: 360
         clip: true; interactive: false; spacing: 6
         model: root.rows
+        // scroll by whole rows: the row at the top is tracked by number and the view placed on it (the list's
+        // content height is only an estimate while rows are created, so stepping its contentY drifts)
+        property int topIndex: 0
+        readonly property int rowsShown: Math.max(1, Math.floor((height + spacing) / (58 + spacing)))
         function scrollBy(n) {
-            var rowH = 64;
-            var maxY = Math.max(0, contentHeight - height);
-            contentY = Math.max(0, Math.min(maxY, contentY + n * rowH));
+            var maxTop = Math.max(0, count - rowsShown);
+            topIndex = Math.max(0, Math.min(maxTop, topIndex + n));
+            positionViewAtIndex(topIndex, ListView.Beginning);
         }
+        onCountChanged: if (topIndex > Math.max(0, count - rowsShown)) scrollBy(0)
         delegate: Rectangle {
             width: list.width; height: 58; radius: 6
             color: root.cPanel
@@ -299,11 +341,25 @@ Item {
         color: root.cMuted; font.pixelSize: 20; font.family: root.ff; lineHeight: 1.3
     }
 
+    // turn signals: this screen hides the firmware's telltale bar, so it shows the arrows itself (as GTDash)
+    Image {   // blinking left indicator
+        source: "assets/left_indicator.png"
+        x: 24; y: parent.height - 33; height: 26; fillMode: Image.PreserveAspectFit
+        smooth: true
+        visible: root.tLeftActive
+    }
+    Image {   // blinking right indicator
+        source: "assets/right_indicator.png"
+        x: parent.width - 24 - 23; y: parent.height - 33; height: 26; fillMode: Image.PreserveAspectFit
+        smooth: true
+        visible: root.tRightActive
+    }
+
     // footer
     Text {
-        x: 24; y: parent.height - 30; width: parent.width - 48
+        x: 60; y: parent.height - 30; width: parent.width - 120
         text: (root.odoKnown ? "" : "Waiting for the odometer…   ")
-              + (list.contentHeight > list.height ? "▲▼ scroll   ·   " : "")
+              + (list.contentHeight > list.height ? (root.stopped ? "▲▼ or indicators scroll   ·   " : "▲▼ scroll   ·   ") : "")
               + "Dates are checked in GARW Genie (the IC7 has no clock)"
         color: root.cMuted; font.pixelSize: 13; font.family: root.ff
     }
